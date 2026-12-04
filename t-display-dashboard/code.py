@@ -24,6 +24,8 @@
 #   THEME="aura"          (a different style per screen; "classic" = the original grey look)
 #   NIGHT_SCREEN="clock"  (or an animation: matrix, fire, stars, plasma, fireworks, mystify, pipes, life,
 #                          bounce; "cycle" = a different one every 20 minutes)
+#   ANTHROPIC_API_KEY="sk-ant-..."  (Ask AI and Stock advisor pages; also upload anthropic_roots.pem)
+#   CLAUDE_MODEL="claude-sonnet-5-5"
 #   STAT_PLAYERS="253802:Virat Kohli,625383:Jasprit Bumrah:bowl"  (Cricinfo id:name[:bowl])
 #   STAT_CLASS="11"       (11 all internationals, 1 Tests, 2 ODIs, 3 T20Is)
 #   TRIVIA_SECONDS="30"   TRIVIA_SOURCE="india" (or "world" = Open Trivia DB, "mix")
@@ -2550,6 +2552,7 @@ TODO_NVM = 3200
 TL_DAYS = 35
 TL_REC = 44          # 2 bytes day number, 36 bytes at-the-desk bits (288 x 5 min), 6 bytes sensor-on bits (48 x 30 min)
 TL_NVM = len(microcontroller.nvm) - 1200 - TL_DAYS * TL_REC
+TEJI_NVM = TL_NVM - 1000      # today's Teji Mandi call verdicts: the last 1000 bytes of the to-do area
 TODO_ROWS = 5
 TODO_PAGE_SECONDS = 6
 
@@ -2567,7 +2570,7 @@ def _todo_load():
 
 def todo_save(items):
     b = json.dumps(items).encode()
-    room = TL_NVM - TODO_NVM - 2      # after it: the desk timeline, then the Ask AI answer (last 1200 bytes)
+    room = TEJI_NVM - TODO_NVM - 2    # after it: Teji verdicts, the desk timeline, the Ask AI answer
     if len(b) > room:
         raise ValueError("the list is full (%d of %d bytes) - clear some done tasks" % (len(b), room))
     microcontroller.nvm[TODO_NVM:TODO_NVM + 2 + len(b)] = bytes([len(b) & 255, len(b) >> 8]) + b
@@ -2985,6 +2988,114 @@ def profit_notify():
         del profit_pending[key]
 
 
+# ---- Teji Mandi: a new buy / sell recommendation mail rings the buzzer and flashes the LED ring.
+# A Google Apps Script in your Gmail account (teji_mandi_watch.gs) checks for new mails from
+# team@mail.tejimandi.com every 5 minutes and adds each one to a private Adafruit IO feed ("teji");
+# the board reads that feed every minute. (The board can't open Google's servers itself - its TLS
+# library rejects their certificate - and ntfy.sh's free quota is used up from Google's servers.)
+# Set it up at http://<board>:8080/teji.
+# CFG: AIO_USER / AIO_KEY (Adafruit IO), TEJI_SEEN (feed entries already rung for),
+# TEJI_NTFY ("on" = the board also pushes it to your phone through your ntfy topic).
+TEJI_EVERY = 60
+teji_next = 30.0             # first check shortly after start
+teji_status = "not checked yet"
+teji_items = []              # the feed's latest entries: dicts with k (buy/sell) and s (text), newest first
+teji_last_new = []           # what rang last time: [(when, kind, text)]
+
+
+def _aio_user():
+    return "".join(c for c in str(cfg("AIO_USER") or "") if c.isalpha() or c.isdigit() or c in "-_")[:40]
+
+
+def _aio_key():
+    return "".join(c for c in str(cfg("AIO_KEY") or "") if c.isalpha() or c.isdigit() or c in "-_")[:64]
+
+
+def teji_on():
+    return bool(_aio_user() and _aio_key())
+
+
+def teji_check():
+    """Read the Adafruit IO feed; ring for entries not seen before."""
+    global teji_status
+    try:
+        _teji_check()
+    except Exception as e:
+        if not teji_status.startswith("failed at %s" % _hhmm()):
+            teji_status = "failed at %s: %s" % (_hhmm(), repr(e)[:70])
+        raise
+
+
+def _teji_check():
+    global teji_status, teji_items
+    if not teji_on():
+        teji_status = "not set up"
+        return
+    url = "https://io.adafruit.com/api/v2/%s/feeds/teji/data?limit=8" % _aio_user()
+    with requests.get(url, headers={"X-AIO-Key": _aio_key()}, timeout=NET_TIMEOUT + 7) as r:
+        st = r.status_code
+        rows = r.json() if st == 200 else None
+    if st != 200:
+        why = {401: "wrong username or key", 403: "wrong username or key",
+               404: "no 'teji' feed yet - run setup in the script"}.get(st, "HTTP %d" % st)
+        teji_status = "failed at %s: Adafruit IO %s" % (_hhmm(), why)
+        raise RuntimeError("teji: Adafruit IO " + why)
+    rows = [x for x in (rows or []) if isinstance(x, dict) and x.get("id")]      # newest first
+    items = []
+    for x in rows:
+        k, _, txt = str(x.get("value") or "").partition("|")
+        if k == "calls":            # today's new calls: "SYM~Name~terms~upside~time;..."
+            calls = teji_parse_calls(txt)
+            items.append({"id": str(x["id"]), "k": "calls", "calls": calls,
+                          "s": "%d new call%s: %s" % (len(calls), "" if len(calls) == 1 else "s",
+                                                      ", ".join(c["sym"] for c in calls))[:200]})
+        else:
+            items.append({"id": str(x["id"]), "k": "sell" if k == "sell" else "buy", "s": txt[:200] or k})
+    teji_items = items
+    seen = CFG.get("TEJI_SEEN")
+    if not isinstance(seen, list):
+        # first check: whatever is already in the feed counts as seen
+        CFG["TEJI_SEEN"] = [i["id"] for i in items]
+        save_cfg()
+        teji_status = "ok at %s - watching" % _hhmm()
+        return
+    new = [i for i in items if i["id"] not in seen]
+    teji_status = "ok at %s - %s" % (_hhmm(), ("%d new!" % len(new)) if new else "nothing new")
+    if not new:
+        return
+    CFG["TEJI_SEEN"] = ([i["id"] for i in items] + [x for x in seen if x not in [i["id"] for i in items]])[:12]
+    save_cfg()
+    new.reverse()
+    teji_ring(new)
+    teji_take_calls(new)
+
+
+def teji_ring(new):
+    """Buzzer and LED ring for new mails."""
+    global teji_last_new
+    sell = any(i.get("k") == "sell" for i in new)
+    if all(i.get("k") == "calls" and not i.get("calls") for i in new):
+        return                      # (an empty calls message: nothing to ring for)
+    buy = any(i.get("k") != "sell" for i in new)
+    teji_last_new = [(_hhmm(), i.get("k") or "", i.get("s") or "") for i in new]
+    log_err("Teji Mandi: " + "; ".join("%s %s" % (k, s) for _, k, s in teji_last_new))
+    led_event("teji_sell" if sell else "teji_buy")
+    if buzz_on("BUZZ_TEJI"):
+        if buy:
+            beep("buy")
+        if sell:
+            beep("sell")
+    if (cfg("TEJI_NTFY") or "off") == "on" and (cfg("NTFY_TOPIC") or "").strip():
+        for i in new:
+            try:
+                ntfy_send("Teji Mandi: new %s" % (i.get("k") or "mail").upper(), i.get("s") or "",
+                          "chart_with_downwards_trend" if i.get("k") == "sell" else "chart_with_upwards_trend")
+            except Exception as e:  # noqa: BLE001 - the buzzer already rang
+                log_err("teji ntfy failed: %r" % (e,))
+                free_sockets()
+                break
+
+
 class StocksScreen(Screen):
     ROW_H = 47                      # three big rows a page
     F1, F2 = F_NEWS2, F_MED         # first and second line of a row
@@ -3160,63 +3271,191 @@ stocks_screen = StocksScreen()
 EXTRA["stocks"] = stocks_screen
 
 
-# ------------------------------------------------------------- ask AI (Gemini)
-# Type a question at http://<board>:8080/ask; the answer stays on this screen until you
-# ask something else (and survives restarts).  Needs GEMINI_API_KEY in settings.toml.
-GEMINI_KEY = os.getenv("GEMINI_API_KEY") or ""
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
-ASK_NVM = len(microcontroller.nvm) - 1200      # the last answer lives after the to-do list
+# ------------------------------------------------------------- Claude (Ask AI + Stock advisor)
+# Ask a question at http://<board>:8080/ask, or have stocks researched at /advisor; the answer stays
+# on its screen until you ask again (and survives restarts). Needs ANTHROPIC_API_KEY in settings.toml
+# (CLAUDE_MODEL changes the model) and /anthropic_roots.pem next to code.py: api.anthropic.com is
+# signed by Google Trust Services, which the board's built-in certificate list rejects.
+CLAUDE_KEY = os.getenv("ANTHROPIC_API_KEY") or ""
+CLAUDE_URL = "https://api.anthropic.com/v1/messages"
+ASK_NVM = len(microcontroller.nvm) - 1200      # the last Ask AI answer lives after the to-do list...
+ADV_NVM = len(microcontroller.nvm) - 500       # ...and the last stock verdicts after that
 ASK_CHARS = 420                                # what the screen holds in its smallest type
 ASK_RULES = ("You are answering on a tiny 320x170 pixel desk display. Reply in plain text only, "
              "at most %d characters, shorter when you can. No markdown, no bullet symbols, no "
-             "emojis, no line breaks, ASCII characters only. Give the answer itself, no preamble." % ASK_CHARS)
+             "emojis, no line breaks, ASCII characters only. Give the answer itself, no preamble. "
+             "Search the web only when the question needs current information." % ASK_CHARS)
+ADV_RULES = """You are an equity research analyst for an individual investor in India. The investor lists one or more stocks, sometimes with a target price, a time frame or the price they bought at. For each stock decide RECOMMEND (worth buying or holding toward the target) or REJECT.
+
+The message includes fresh market data from Yahoo Finance for each stock: current price, 52-week range and monthly closes. Treat those numbers as current and correct; never replace them with remembered prices. For the business itself (earnings trend, valuation, debt, management, sector) use what you know, and say briefly when that may be out of date. %s If a stock has no market data, the verdict is NODATA.
+
+If no target is given, set your own 12-month target and judge the stock against it. If no time frame is given, assume 12 months. RECOMMEND only when the target is reachable on reasonable assumptions, the business is sound and the reward clearly beats the risk; REJECT when the target needs heroic assumptions, the price is already at or above it, the business is weak or the risk outweighs the upside. Be decisive and willing to reject.
+
+Keep it short: for each stock, two or three plain sentences with the verdict, the main reason and the main risk. No tables, no headings.
+
+Then, as the very last lines of your reply, one line per stock in exactly this format, ASCII only, numbers without commas or currency signs:
+VERDICT|<symbol>|<RECOMMEND or REJECT or NODATA>|<current price>|<target>|<upside percent as a signed integer>|<High or Medium or Low>|<the main reason in at most 70 characters>
+Example: VERDICT|TATAMOTORS|RECOMMEND|712|850|+19|Medium|JLR margins recovering, EV volumes up, valuation below peers"""
+ADV_NEWS = ("Use web search at most once per stock, only to check the latest quarterly results and news "
+            "from the last few weeks.")
+ADV_NO_NEWS = "You have no web access, so don't mention searching."
+CLAUDE_PRICES = {"claude-sonnet-5-5": (2.0, 10.0), "claude-sonnet-5": (2.0, 10.0), "claude-haiku-5-5": (0.1, 0.5),
+                 "claude-opus-5-5": (4.0, 20.0)}       # $ per million tokens in / out (estimate)
 
 
-def gemini_model():
-    return cfg("GEMINI_MODEL") or "gemini-flash-latest"
+def claude_model():
+    return cfg("CLAUDE_MODEL") or "claude-sonnet-5-5"
 
 
-ask_session = None          # a requests session that trusts the certificates in /google_roots.pem
+claude_sess = None          # a requests session that trusts /anthropic_roots.pem
+claude_roots = ""           # which file it uses ("" = the board's built-in list)
 
 
-def gemini_requests():
-    """The board's built-in certificate list doesn't cover Google's API servers
-    (MBEDTLS_ERR_X509_FATAL_ERROR), so Gemini calls check against /google_roots.pem when it's there."""
-    global ask_session
-    if ask_session is None:
-        try:
-            with open("/google_roots.pem") as f:
-                pem = f.read()
-            import ssl
-            ctx = ssl.create_default_context()
-            ctx.load_verify_locations(cadata=pem)
-            ask_session = adafruit_requests.Session(pool, ctx)
-        except Exception as e:  # noqa: BLE001 - no file: the built-in list
-            log_err("google_roots.pem not used: %r" % (e,))
-            ask_session = requests
-    return ask_session
+def claude_requests():
+    global claude_sess, claude_roots
+    if claude_sess is None:
+        claude_sess = requests
+        for fn in ("/anthropic_roots.pem", "/google_roots.pem"):
+            try:
+                with open(fn) as f:
+                    pem = f.read()
+                import ssl
+                ctx = ssl.create_default_context()
+                ctx.load_verify_locations(cadata=pem)
+                claude_sess, claude_roots = adafruit_requests.Session(pool, ctx), fn
+                break
+            except Exception as e:  # noqa: BLE001 - try the next file
+                if not isinstance(e, OSError):
+                    log_err("%s not used: %r" % (fn, e))
+    return claude_sess
 
 
-def ask_gemini(prompt):
-    """One question to Gemini -> its answer as plain text. Raises with Google's message on errors."""
-    body = json.dumps({"systemInstruction": {"parts": [{"text": ASK_RULES}]},
-                       "contents": [{"role": "user", "parts": [{"text": prompt}]}]})
-    with gemini_requests().post(GEMINI_URL % gemini_model(), data=body, timeout=40,
-                       headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY}) as r:
-        status = r.status_code
-        d = r.json()
-    if "error" in d:
-        raise RuntimeError("Gemini: %s" % (d["error"].get("message") or "HTTP %d" % status)[:160])
-    cands = d.get("candidates") or []
-    parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
-    txt = " ".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+def claude_stream(system, question, effort, searches, max_tokens, progress=None):
+    """One streamed Claude request -> (answer text, stop reason, usage). Only the answer text is kept:
+    web-search results (tens of KB) stream past without being stored. progress(n, query) is told
+    about each web search. searches=0: no web search at all (much cheaper)."""
+    req = {"model": claude_model(), "max_tokens": max_tokens, "stream": True, "system": system,
+           "output_config": {"effort": effort}, "messages": [{"role": "user", "content": question}]}
+    if searches:
+        req["tools"] = [{"type": "web_search_20260209", "name": "web_search", "max_uses": searches,
+                         "user_location": {"type": "approximate", "country": "IN"}}]
+    body = json.dumps(req)
+    hdr = {"x-api-key": CLAUDE_KEY, "anthropic-version": "2026-10-21", "content-type": "application/json"}
+    if claude_model().startswith(("claude-sonnet-5-5", "claude-opus-5", "claude-fable-5")):
+        # if the model declines, the API answers with another model instead of stopping
+        body = body[:-1] + ', "fallbacks": "default"}'
+        hdr["anthropic-beta"] = "server-side-fallback-2026-07-01"
+    out, stop, nsearch, tool_i, qbuf = [], None, 0, -1, ""
+    use = {"in": 0, "out": 0, "search": 0}
+    ticked = time.monotonic()
+    with claude_requests().post(CLAUDE_URL, data=body, headers=hdr, timeout=50) as r:   # < the watchdog
+        if r.status_code != 200:
+            try:
+                msg = (r.json().get("error") or {}).get("message") or ""
+            except Exception:  # noqa: BLE001
+                msg = ""
+            raise RuntimeError("Claude HTTP %d: %s" % (r.status_code, msg[:160]))
+        buf, skip = b"", False
+        for chunk in r.iter_content(chunk_size=1024):
+            dog()
+            if progress and time.monotonic() - ticked > 2:
+                ticked = time.monotonic()
+                progress(nsearch, None)              # keeps the elapsed time on screen moving
+            start = 0
+            while True:
+                i = chunk.find(b"\n", start)
+                if i < 0:
+                    if not skip:
+                        buf += chunk[start:]
+                        if len(buf) > 6000:         # a search-result block: let it stream past
+                            buf, skip = b"", True
+                    break
+                line, start = buf + chunk[start:i], i + 1
+                buf = b""
+                if skip:
+                    skip = False
+                    continue
+                if not line.startswith(b"data: "):
+                    continue
+                try:
+                    d = json.loads(line[6:].decode())
+                except ValueError:
+                    continue
+                t = d.get("type")
+                if t == "content_block_delta":
+                    dl = d.get("delta") or {}
+                    if dl.get("type") == "text_delta":
+                        out.append(dl.get("text") or "")
+                    elif dl.get("type") == "input_json_delta" and d.get("index") == tool_i:
+                        qbuf += dl.get("partial_json") or ""
+                elif t == "content_block_start":
+                    cb = d.get("content_block") or {}
+                    if cb.get("type") == "server_tool_use" and cb.get("name") == "web_search":
+                        nsearch, tool_i, qbuf = nsearch + 1, d.get("index"), ""
+                        if progress:
+                            progress(nsearch, None)
+                elif t == "content_block_stop" and d.get("index") == tool_i:
+                    tool_i = -1
+                    if progress:
+                        try:
+                            progress(nsearch, json.loads(qbuf).get("query"))
+                        except (ValueError, AttributeError):
+                            pass
+                elif t in ("message_start", "message_delta"):
+                    if t == "message_delta":
+                        stop = (d.get("delta") or {}).get("stop_reason") or stop
+                    u = (d.get("message") or {}).get("usage") if t == "message_start" else d.get("usage")
+                    if u:
+                        use["in"] = max(use["in"], (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
+                                        + (u.get("cache_creation_input_tokens") or 0))
+                        use["out"] = max(use["out"], u.get("output_tokens") or 0)
+                        use["search"] = max(use["search"], (u.get("server_tool_use") or {}).get("web_search_requests") or 0)
+                elif t == "error":
+                    raise RuntimeError("Claude: %s" % ((d.get("error") or {}).get("message") or "error")[:160])
+    ai_spend(use)
+    if stop == "refusal":
+        raise RuntimeError("Claude declined to answer that")
+    return "".join(out), stop, use
+
+
+ai_last_cost = {}            # kind -> (dollars, usage) of the last request
+
+
+def ai_spend(use):
+    """Estimated dollars for one request; added to this month's running total in CFG["AI_SPEND"]."""
+    pin, pout = CLAUDE_PRICES.get(claude_model(), (2.0, 10.0))
+    usd = use["in"] * pin / 1e6 + use["out"] * pout / 1e6 + use["search"] * 0.01
+    use["usd"] = usd
+    t = time.localtime()
+    month = "%d-%02d" % (t.tm_year, t.tm_mon)
+    sp = CFG.get("AI_SPEND")
+    if not isinstance(sp, list) or len(sp) != 3 or sp[0] != month:
+        sp = [month, 0.0, 0]
+    CFG["AI_SPEND"] = [month, round(sp[1] + usd, 4), sp[2] + 1]
+    try:
+        save_cfg()
+    except Exception:  # noqa: BLE001
+        pass
+    return usd
+
+
+def claude_plain(txt):
+    """Markdown-free ASCII for the screen fonts."""
+    for uni, asc in (("—", "-"), ("–", "-"), ("‘", "'"), ("’", "'"), ("“", '"'),
+                     ("”", '"'), ("…", "..."), ("×", "x"), ("•", "-"), ("°", " deg "),
+                     ("₹", "Rs ")):
+        txt = txt.replace(uni, asc)
+    return txt.replace("*", "").replace("`", "").replace("#", "")
+
+
+def ask_claude(prompt):
+    """One question -> a short plain-text answer."""
+    txt, stop, use = claude_stream(ASK_RULES, prompt, "low", 2, 2000)
+    ai_last_cost["ask"] = use
+    txt = " ".join(claude_plain(txt).split())
     if not txt:
-        why = (cands[0].get("finishReason") if cands else (d.get("promptFeedback") or {}).get("blockReason")) or "?"
-        raise RuntimeError("Gemini gave no answer (%s)" % why)
-    for uni, plain in (("\u2014", "-"), ("\u2013", "-"), ("\u2018", "'"), ("\u2019", "'"), ("\u201c", '"'),
-                       ("\u201d", '"'), ("\u2026", "..."), ("\u00d7", "x"), ("\u2022", "-"), ("\u00b0", " deg ")):
-        txt = txt.replace(uni, plain)           # the screen fonts are ASCII
-    return " ".join(txt.replace("*", "").replace("`", "").split())
+        raise RuntimeError("Claude gave no answer (%s)" % stop)
+    return txt
 
 
 class AskScreen(Screen):
@@ -3227,14 +3466,14 @@ class AskScreen(Screen):
         global root
         Screen.__init__(self)
         root = self.grp
-        self.sub, self.clock = _head("ASK AI", 0x4C8DF6)
-        self.q_lbl = text(F_SMALL, "", 6, 26, 0x7FB0FF)
+        self.sub, self.clock = _head("ASK AI", 0xD97757)
+        self.q_lbl = text(F_SMALL, "", 6, 26, 0xF0B49A)
         self.lines = [text(F_SMALL, "", 6, self.TOP, WHITE) for _ in range(10)]
         self.q = self.a = self.when = ""
         try:
             nv = microcontroller.nvm
             n = nv[ASK_NVM] | (nv[ASK_NVM + 1] << 8)
-            if 2 <= n <= len(nv) - ASK_NVM - 2:
+            if 2 <= n <= ADV_NVM - ASK_NVM - 2:
                 d = json.loads(bytes(nv[ASK_NVM + 2:ASK_NVM + 2 + n]).decode())
                 self.q, self.a, self.when = d.get("q", ""), d.get("a", ""), d.get("t", "")
         except Exception as e:  # noqa: BLE001
@@ -3255,9 +3494,10 @@ class AskScreen(Screen):
         n = nv[TODO_NVM] | (nv[TODO_NVM + 1] << 8)
         if ASK_NVM - TODO_NVM - 2 < n <= len(nv) - TODO_NVM - 2:
             return                              # an old, very long to-do list still sits there
+        room = ADV_NVM - ASK_NVM - 2
         b = json.dumps({"q": q, "a": a, "t": self.when}).encode()
-        if len(b) > len(nv) - ASK_NVM - 2:
-            b = json.dumps({"q": q[:60], "a": a[:ASK_CHARS], "t": self.when}).encode()
+        if len(b) > room:
+            b = json.dumps({"q": q[:100], "a": a[:ASK_CHARS], "t": self.when}).encode()[:room]
         nv[ASK_NVM:ASK_NVM + 2 + len(b)] = bytes([len(b) & 255, len(b) >> 8]) + b
 
     def enter(self, now):
@@ -3292,6 +3532,541 @@ class AskScreen(Screen):
 
 ask_screen = AskScreen()
 EXTRA["ask"] = ask_screen
+
+
+# ---- Stock advisor: the verdicts are [symbol, RECOMMEND/REJECT/NODATA, price, target, upside %, confidence, reason]
+def adv_parse(txt):
+    """Claude's reply -> (verdict rows, the report without the VERDICT lines)."""
+    rows, report = [], []
+    for ln in txt.split("\n"):
+        s = ln.strip().strip("`* ")
+        if s.startswith("VERDICT|"):
+            p = s.split("|", 7)
+            if len(p) == 8:
+                v = p[2].strip().upper().replace(" ", "")
+                rows.append([_screen_text(p[1].strip())[:14], v if v in ("RECOMMEND", "REJECT") else "NODATA",
+                             p[3].strip()[:9], p[4].strip()[:9], p[5].strip()[:5], p[6].strip()[:6],
+                             _screen_text(claude_plain(p[7]).strip())[:80]])
+        else:
+            report.append(ln)
+    return rows, "\n".join(report).strip()
+
+
+ADV_STOP = ("TARGET", "BOUGHT", "IN", "AT", "BUY", "SELL", "HOLD", "FOR", "WITH", "AND", "BY", "MY", "AVG",
+            "AVERAGE", "SL", "STOP", "STOPLOSS", "TIME", "PRICE", "TGT", "HORIZON", "MONTHS", "YEAR", "YEARS")
+
+
+def adv_split(q):
+    """'TATAMOTORS 850; JKCEMENT, COROMANDEL target 2100 in 6 months, bought at 1650'
+    -> ['TATAMOTORS 850', 'JKCEMENT', 'COROMANDEL target 2100 in 6 months, bought at 1650']"""
+    out = []
+    for part in q.replace("\n", ";").split(";"):
+        for piece in part.split(","):
+            piece = piece.strip()
+            if not piece:
+                continue
+            w = piece.split()[0].upper()
+            if out and (w in ADV_STOP or not w[:1].isalpha()):
+                out[-1] += ", " + piece             # "bought at 1650" belongs to the stock before
+            else:
+                out.append(piece)
+    return out[:8]
+
+
+def adv_symbol(item):
+    """First word of an item -> NSE symbol (Yahoo adds .NS)."""
+    w = item.split()[0].upper()
+    return "".join(c for c in w if c.isalpha() or c.isdigit() or c in "&-.^")
+
+
+def yahoo_snapshot(sym):
+    """Price, 52-week range and monthly closes for one stock, as a line of text for Claude."""
+    ysym = sym if "." in sym or sym.startswith("^") else sym + ".NS"
+    url = ("https://query1.finance.yahoo.com/v8/finance/chart/%s?range=1y&interval=1mo"
+           % ysym.replace("&", "%26").replace("^", "%5E"))
+    with requests.get(url, headers=YAHOO_HDR, timeout=NET_TIMEOUT) as r:
+        st = r.status_code
+        d = r.json() if st == 200 else None
+    if st != 200 or not d:
+        return "%s: no market data (Yahoo HTTP %d - check the NSE symbol)" % (sym, st)
+    res = (d.get("chart") or {}).get("result") or []
+    if not res:
+        return "%s: no market data (unknown symbol)" % sym
+    m = res[0].get("meta") or {}
+    px = m.get("regularMarketPrice")
+    if not px:
+        return "%s: no market data" % sym
+    closes = [c for c in (((res[0].get("indicators") or {}).get("quote") or [{}])[0].get("close") or []) if c]
+    hi, lo = m.get("fiftyTwoWeekHigh"), m.get("fiftyTwoWeekLow")
+    parts = ["%s (%s): price %.2f %s" % (sym, m.get("longName") or m.get("shortName") or ysym, px, m.get("currency") or "")]
+    if hi and lo and hi > lo:
+        parts.append("52-week low %.2f, high %.2f (price at %d%% of that range)" % (lo, hi, (px - lo) * 100 / (hi - lo)))
+    for n, label in ((12, "1 year"), (6, "6 months"), (3, "3 months")):
+        if len(closes) > n:
+            parts.append("%s %+.1f%%" % (label, (px - closes[-1 - n]) / closes[-1 - n] * 100))
+    if closes:
+        parts.append("monthly closes, oldest first: " + ", ".join("%.0f" % c for c in closes[-13:]))
+    return "; ".join(parts)
+
+
+def adv_question(q, progress=None):
+    """The stocks asked about plus Yahoo data for each, as the message for Claude."""
+    items = adv_split(q)
+    lines = []
+    for i, it in enumerate(items):
+        sym = adv_symbol(it)
+        if progress:
+            progress(0, "prices for %s (%d of %d)" % (sym, i + 1, len(items)))
+        dog()
+        try:
+            lines.append(yahoo_snapshot(sym))
+        except Exception as e:  # noqa: BLE001
+            if _net_error(e):
+                raise
+            lines.append("%s: no market data (%s)" % (sym, repr(e)[:40]))
+    t = time.localtime()
+    return ("Stocks to review (with my targets / details where I gave them):\n" + "\n".join("- " + x for x in items) +
+            "\n\nMarket data from Yahoo Finance, fetched %d %s %d %02d:%02d:\n" % (
+                t.tm_mday, MONTHS[t.tm_mon - 1], t.tm_year, t.tm_hour, t.tm_min) +
+            "\n".join("- " + x for x in lines)), len(items)
+
+
+class AdvisorScreen(Screen):
+    PAGE_SECS = 7
+    TITLE = "STOCK ADVISOR"
+    ROW = 7                          # fields per verdict row
+    COLS = {"RECOMMEND": (0x1E8E4E, 0x4CD964), "REJECT": (0xB03A3A, 0xFF6B6B), "NODATA": (0x555B63, 0xB0B6BE)}
+
+    def __init__(self):
+        global root
+        Screen.__init__(self)
+        root = self.grp
+        self.sub, self.clock = _head(self.TITLE, 0xD97757)
+        self.sym = text(F_NEWS, "", 6, 28, WHITE)
+        self.pill = RoundRect(196, 28, 118, 26, 8, fill=0x555B63)
+        root.append(self.pill)
+        self.verdict = text(F_MED, "", 255, 41, WHITE, center=True)
+        self.prices = text(F_MED, "", 6, 62, 0xDDE3EA)
+        self.upside = text(F_MED, "", 314, 62, WHITE, right=True)
+        self.meta = text(F_SMALL, "", 6, 86, 0x8A9099)
+        self.page_lbl = text(F_SMALL, "", 314, 86, 0x8A9099, right=True)
+        self.lines = [text(F_NEWS2, "", 6, 100, WHITE) for _ in range(4)]
+        self.items, self.q, self.when = [], "", ""
+        self.page, self.page_at = 0, 0.0
+        self.busy = None             # while researching: [stocks asked, started, searches, last query]
+        self.rs = "₹" if F_MED.get_glyph(0x20B9) else "Rs "
+        try:
+            d = self.load()
+            if d:
+                self.items = [[str(c) for c in x] for x in d["v"] if isinstance(x, list) and len(x) == self.ROW]
+                self.q, self.when = str(d.get("q", "")), str(d.get("t", ""))
+        except Exception as e:  # noqa: BLE001 - nothing saved yet (or the old, longer Ask AI answer)
+            print("saved verdicts unreadable:", repr(e))
+        self.dirty = True
+
+    def load(self):
+        nv = microcontroller.nvm
+        n = nv[ADV_NVM] | (nv[ADV_NVM + 1] << 8)
+        if 2 <= n <= len(nv) - ADV_NVM - 2:
+            return json.loads(bytes(nv[ADV_NVM + 2:ADV_NVM + 2 + n]).decode())
+        return None
+
+    def empty_text(self):
+        return "Enter stocks at http://%s:%d/advisor" % (MY_IP, LOGIN_PORT)
+
+    def meta_text(self, row):
+        return "Confidence: %s" % row[5] if row[5] else ""
+
+    @property
+    def dwell(self):                 # long enough to page through every stock once
+        return max(SCREEN_SECONDS, self.PAGE_SECS * len(self.items)) if self.items else None
+
+    def skip(self):
+        return not self.items and self.busy is None
+
+    def start(self, q):
+        self.busy = [q, time.monotonic(), 0, ""]
+        self.dirty = True
+        self.draw()
+
+    def progress(self, n, query):
+        if self.busy is not None:
+            self.busy[2] = n
+            if query:
+                self.busy[3] = query
+            self.draw()
+
+    def set(self, q, items):
+        self.busy = None
+        self.items, self.q, self.page, self.page_at = items, q, 0, time.monotonic()
+        t = time.localtime()
+        self.when = "%d %s %02d:%02d" % (t.tm_mday, MONTHS[t.tm_mon - 1], t.tm_hour, t.tm_min)
+        self.dirty = True
+        nv = microcontroller.nvm
+        room = len(nv) - ADV_NVM - 2
+        keep = [list(x) for x in items[:8]]
+        b = json.dumps({"q": q[:60], "t": self.when, "v": keep}).encode()
+        cut = 80
+        while len(b) > room and cut > 0:         # shorten the reasons until it fits
+            cut -= 10
+            for x in keep:
+                x[6] = x[6][:cut]
+            b = json.dumps({"q": q[:40], "t": self.when, "v": keep}).encode()
+        if len(b) <= room:
+            nv[ADV_NVM:ADV_NVM + 2 + len(b)] = bytes([len(b) & 255, len(b) >> 8]) + b
+
+    def failed(self):
+        self.busy = None
+        self.dirty = True
+
+    def enter(self, now):
+        self.page, self.page_at = 0, now
+        self.draw()
+
+    def boot(self, now):             # BOOT button: next stock
+        if self.items:
+            self.page, self.page_at = (self.page + 1) % len(self.items), now
+            self.draw()
+
+    def frame(self, now):
+        if self.busy is None and len(self.items) > 1 and now - self.page_at > self.PAGE_SECS:
+            self.page, self.page_at = (self.page + 1) % len(self.items), now
+            self.dirty = True
+        if self.dirty:
+            self.draw()
+
+    def second(self, hhmm):
+        Screen.second(self, hhmm)
+        if self.busy is not None:
+            self.draw()
+
+    def _body(self, t, colour=WHITE):
+        for font in (F_NEWS2, F_MED, F_SMALL):
+            rows, fits = wrap_px(font, t, 308, 3 if font is F_NEWS2 else (4 if font is F_MED else 5))
+            if fits:
+                break
+        lh = {F_NEWS2: 23, F_MED: 17}.get(font, 12)
+        for i, lbl in enumerate(self.lines):
+            if lbl.font is not font:
+                lbl.font = font
+            lbl.anchored_position = (6, 102 + i * lh)
+            _set(lbl, rows[i] if i < len(rows) else "", colour)
+
+    def draw(self):
+        self.dirty = False
+        if self.busy is not None:
+            q, t0, n, last = self.busy
+            _set(self.sub, "RESEARCHING")
+            _set(self.sym, _fit(F_NEWS, _screen_text(q).upper(), 308))
+            self.pill.hidden = True
+            _set(self.verdict, "")
+            _set(self.prices, ("%d web search%s so far" % (n, "" if n == 1 else "es")) if n else "Claude is on it")
+            _set(self.upside, "")
+            _set(self.meta, "%d s" % (time.monotonic() - t0))
+            _set(self.page_lbl, "")
+            self._body(("Looking up: " + _screen_text(last)) if last else "Asking Claude...", 0xF0B49A)
+            return
+        _set(self.sub, self.when.upper())
+        if not self.items:
+            _set(self.sym, "No verdicts yet")
+            self.pill.hidden = True
+            for lbl in (self.verdict, self.prices, self.upside, self.meta, self.page_lbl):
+                _set(lbl, "")
+            self._body(self.empty_text(), 0x8A9099)
+            return
+        row = self.items[self.page % len(self.items)]
+        sym, v, price_, target, up, conf, why = row[:7]
+        fill, fg = self.COLS.get(v, self.COLS["NODATA"])
+        _set(self.sym, _fit(F_NEWS, sym, 186))
+        self.pill.hidden = False
+        self.pill.fill = fill
+        _set(self.verdict, "NO DATA" if v == "NODATA" else v)
+        _set(self.prices, ("%s%s  >  %s%s" % (self.rs, price_, self.rs, target)) if price_ and target else "")
+        neg = up.startswith("-")
+        _set(self.upside, (up if up[:1] in "+-" else "+" + up) + "%" if up else "", RED if neg else GREEN)
+        _set(self.meta, self.meta_text(row))
+        _set(self.page_lbl, "%d/%d" % (self.page % len(self.items) + 1, len(self.items)) if len(self.items) > 1 else "")
+        self._body(why, fg if v == "NODATA" else WHITE)
+
+
+adv_screen = AdvisorScreen()
+EXTRA["advisor"] = adv_screen
+adv_report = ""              # the last full research report (RAM only: lost on a restart)
+ai_job = None                # waiting request: {"kind": "ask"/"adv", "q": text}
+ai_err = {"ask": "", "adv": ""}
+ai_busy = ""                 # kind of the request running now (for the web pages)
+
+
+def ai_run():
+    """Run the waiting Claude request (called from the main loop; blocks for its length)."""
+    global ai_job, ai_busy, adv_report, force_show
+    job, ai_job = ai_job, None
+    kind, q = job["kind"], job["q"]
+    ai_busy, ai_err[kind] = kind, ""
+    free_sockets()               # the secure connection needs the memory other connections hold
+    gc.collect()
+    t0 = time.monotonic()
+    old = (ask_screen.q, ask_screen.a, ask_screen.when)
+    try:
+        if kind == "ask":
+            ask_screen.set(q, "Thinking...", keep=False)
+            display.root_group = ask_screen.grp
+            ask_screen.draw()
+            a = ask_claude(q)
+            ask_screen.set(q, a)
+            added = _screen_on("ask", "weather")
+        else:
+            adv_screen.start(q)
+            display.root_group = adv_screen.grp
+            question, n = adv_question(q, adv_screen.progress)
+            news = job.get("news")
+            txt, stop, use = claude_stream(ADV_RULES % (ADV_NEWS if news else ADV_NO_NEWS), question, "low",
+                                           min(n, 5) if news else 0, 4000, adv_screen.progress)
+            ai_last_cost["adv"] = use
+            rows, adv_report = adv_parse(txt)
+            if stop in ("max_tokens", "pause_turn"):
+                adv_report += "\n\n[The answer was cut short (%s) - try fewer stocks at a time.]" % stop
+            if not rows:
+                raise RuntimeError("Claude's answer had no verdict lines (%s) - see the report" % stop)
+            adv_screen.set(q, rows)
+            added = _screen_on("advisor", "ask")
+        if added:
+            try:
+                save_cfg()
+            except Exception:  # noqa: BLE001
+                pass
+        force_show = "ask" if kind == "ask" else "advisor"
+        log_err("%s done in %d s" % (kind, time.monotonic() - t0))
+    except Exception as e:  # noqa: BLE001
+        log_err("%s failed after %d s: %r" % (kind, time.monotonic() - t0, e))
+        msg = str(e) or repr(e)
+        if "X509" in msg or "-12288" in msg:
+            msg += (" - upload anthropic_roots.pem next to code.py and restart the board" if not claude_roots
+                    else " - %s doesn't cover Anthropic's certificate any more" % claude_roots)
+        ai_err[kind] = msg[:300]
+        if kind == "ask":
+            ask_screen.q, ask_screen.a, ask_screen.when = old
+            ask_screen.dirty = True
+        else:
+            adv_screen.failed()
+        force_show = "ask" if kind == "ask" else "advisor"
+    finally:
+        ai_busy = ""
+        free_sockets()
+
+
+# ---- Teji Mandi calls: the Apps Script sends today's new calls (stocks it hasn't sent before today);
+# the board fetches Yahoo prices and has Claude judge each one (5 a request, 1 web search per stock), then
+# shows the day's verdicts on the TEJI CALLS screen. A new day starts a fresh list.
+TEJI_RULES = """You review stock calls from Teji Mandi, a research-based advisory service, for an individual investor in India. Each call comes with a holding period and the upside the service claims. For each call decide RECOMMEND (worth acting on) or REJECT.
+
+The message includes fresh market data from Yahoo Finance for each stock: current price, 52-week range and monthly closes. Treat those numbers as current and correct. Use web search once per stock to check the latest quarterly results and any news from the last few weeks, ideally including why the stock is being recommended now. If a stock has no market data, the verdict is NODATA.
+
+The target is the claimed upside applied to the current price; the time frame is the holding period. Judge each call on its own terms:
+- Long term (12 months): business quality, earnings growth and whether the valuation is justified by that growth.
+- Mid term (1 to 3 months): a near-term catalyst (results, orders, sector tailwind) and the price trend.
+- Short term (1 to 14 days): a trading call. Judge the trend, momentum and whether the move fits the stock's usual swings (use the monthly closes as a guide to how much it moves). Don't judge it on long-term valuation, and don't call a few percent in two weeks unrealistic for a liquid stock.
+
+A price near or above its 52-week high is not a reason to reject on its own: many good calls buy strength or a breakout. Count it against the call only when the run looks exhausted or isn't backed by earnings.
+
+These calls were already screened by an analyst team, so start neutral rather than sceptical. RECOMMEND when the case holds up and the reward is at least comparable to the risk over the holding period. REJECT only for a concrete problem: weakening results, a governance or debt worry, a valuation far ahead of growth for a long-term call, a broken trend for a short-term call, or news that undercuts the thesis. When the evidence is mixed, pick the side it leans to and give Low confidence. Expect a mix of verdicts across a list; don't default to either one.
+
+Keep it short: for each stock, two or three plain sentences with the verdict, the main reason and the main risk. No tables, no headings.
+
+Then, as the very last lines of your reply, one line per stock in exactly this format, ASCII only, numbers without commas or currency signs:
+VERDICT|<symbol>|<RECOMMEND or REJECT or NODATA>|<current price>|<target>|<upside percent as a signed integer>|<High or Medium or Low>|<the main reason in at most 70 characters>
+Example: VERDICT|TATAMOTORS|RECOMMEND|712|850|+19|Medium|JLR margins recovering, EV volumes up, valuation below peers"""
+TEJI_TERMS = {"L": ("Long term", "12-month holding"), "M": ("Mid term", "1 to 3 month holding"),
+              "S": ("Short term", "1 to 14 day holding")}
+TEJI_BATCH = 5
+teji_queue = []              # calls waiting for Claude: dicts sym, name, t (terms L/M/S), up (claimed upside %), at
+teji_ai_err = ""
+teji_retry_at = 0.0
+teji_report = ""             # Claude's notes on the last batch (RAM only)
+
+
+def _today():
+    t = time.localtime()
+    return "%d-%02d-%02d" % (t.tm_year, t.tm_mon, t.tm_mday)
+
+
+def teji_parse_calls(txt):
+    """'TI~Tilaknagar Inds.~L~+39.49~09:22;CDSL~C D S L~MS~+16.37~11:21' -> list of dicts."""
+    out = []
+    for part in txt.split(";"):
+        f = part.split("~")
+        sym = "".join(ch for ch in f[0].strip().upper() if ch.isalpha() or ch.isdigit() or ch in "&-")[:20]
+        if sym and len(f) >= 4 and sym not in [c["sym"] for c in out]:
+            out.append({"sym": sym, "name": _screen_text(f[1].strip())[:30],
+                        "t": "".join(ch for ch in f[2] if ch in "LMS")[:3], "up": f[3].strip()[:8],
+                        "at": f[4].strip()[:8] if len(f) > 4 else ""})
+    return out[:20]
+
+
+def teji_nvm_free():
+    """False while an old, long to-do list still runs into the Teji slot."""
+    nv = microcontroller.nvm
+    n = nv[TODO_NVM] | (nv[TODO_NVM + 1] << 8)
+    return not 2 <= n <= len(nv) - TODO_NVM - 2 or TODO_NVM + 2 + n <= TEJI_NVM
+
+
+class TejiScreen(AdvisorScreen):
+    TITLE = "TEJI CALLS"
+    ROW = 8                          # the advisor's 7 fields + holding terms (L/M/S)
+    PAGE_SECS = 6
+    MAX = 12
+    V = {"R": "RECOMMEND", "J": "REJECT", "N": "NODATA"}
+
+    def __init__(self):
+        self.day = ""
+        AdvisorScreen.__init__(self)
+
+    def load(self):
+        if not teji_nvm_free():
+            return None
+        nv = microcontroller.nvm
+        n = nv[TEJI_NVM] | (nv[TEJI_NVM + 1] << 8)
+        if not 2 <= n <= TL_NVM - TEJI_NVM - 2:
+            return None
+        d = json.loads(bytes(nv[TEJI_NVM + 2:TEJI_NVM + 2 + n]).decode())
+        self.day = str(d.get("d", ""))
+        rows = []
+        for r in d.get("v") or []:            # rows are kept as "SYM|R|price|target|up|conf|terms|reason"
+            f = str(r).split("|", 7)
+            if len(f) == 8:
+                rows.append([f[0], self.V.get(f[1], "NODATA"), f[2], f[3], f[4], f[5], f[7], f[6]])
+        return {"v": rows, "t": d.get("t", ""), "q": ""}
+
+    def save(self):
+        if not teji_nvm_free():
+            return
+        room = TL_NVM - TEJI_NVM - 2
+        keep, cut = list(self.items), 80
+
+        def pack():
+            return json.dumps({"d": self.day, "t": self.when, "v": ["|".join((
+                x[0], x[1][:1] if x[1] != "REJECT" else "J", x[2], x[3], x[4], x[5], x[7],
+                x[6][:cut].replace("|", "/"))) for x in keep]}).encode()
+        b = pack()
+        while len(b) > room and cut > 20:       # shorten the reasons, then drop the oldest calls
+            cut -= 10
+            b = pack()
+        while len(b) > room and keep:
+            keep.pop()
+            b = pack()
+        nv = microcontroller.nvm
+        nv[TEJI_NVM:TEJI_NVM + 2 + len(b)] = bytes([len(b) & 255, len(b) >> 8]) + b
+
+    def add(self, rows):
+        today = _today()
+        if self.day != today:
+            self.items, self.day = [], today
+        new = [r[0] for r in rows]
+        self.items = (rows + [x for x in self.items if x[0] not in new])[:self.MAX]
+        self.busy = None
+        self.page, self.page_at = 0, time.monotonic()
+        t = time.localtime()
+        self.when = "%d %s %02d:%02d" % (t.tm_mday, MONTHS[t.tm_mon - 1], t.tm_hour, t.tm_min)
+        self.dirty = True
+        self.save()
+
+    def empty_text(self):
+        return ("Today's Teji Mandi calls show up here once Claude has checked them" if CLAUDE_KEY
+                else "Add ANTHROPIC_API_KEY to settings.toml to have Teji calls checked")
+
+    def meta_text(self, row):
+        terms = " + ".join(TEJI_TERMS[t][0].split()[0] for t in row[7] if t in TEJI_TERMS)
+        bits = [b for b in ((terms + " term") if terms else "", ("%s confidence" % row[5]) if row[5] else "") if b]
+        return "  -  ".join(bits)
+
+
+teji_screen = TejiScreen()
+EXTRA["teji"] = teji_screen
+
+
+def teji_take_calls(new):
+    """Calls from new feed entries -> the queue, skipping stocks already checked today or waiting."""
+    if not CLAUDE_KEY:
+        return
+    have = [x[0] for x in teji_screen.items] if teji_screen.day == _today() else []
+    have += [c["sym"] for c in teji_queue]
+    for i in new:
+        for c in i.get("calls") or []:
+            if c["sym"] not in have and len(teji_queue) < 24:
+                have.append(c["sym"])
+                teji_queue.append(c)
+
+
+def teji_question(batch, progress=None):
+    """Today's calls plus Yahoo data for each, as the message for Claude."""
+    calls, data = [], []
+    for i, c in enumerate(batch):
+        if progress:
+            progress(0, "prices for %s (%d of %d)" % (c["sym"], i + 1, len(batch)))
+        dog()
+        try:
+            data.append(yahoo_snapshot(c["sym"]))
+        except Exception as e:  # noqa: BLE001
+            if _net_error(e):
+                raise
+            data.append("%s: no market data (%s)" % (c["sym"], repr(e)[:40]))
+        terms = " and ".join("%s (%s)" % TEJI_TERMS[t] for t in c["t"] if t in TEJI_TERMS) or "holding period not given"
+        up = c["up"].lstrip("+")
+        calls.append("%s (%s): %s call made today%s; claims %s%% %s from the call price" % (
+            c["sym"], c["name"] or c["sym"], terms, (" at " + c["at"]) if c["at"] else "",
+            up.lstrip("-"), "downside" if up.startswith("-") else "upside"))
+    t = time.localtime()
+    return ("Today's calls from Teji Mandi (if a stock has two holding periods, judge it on the longer one):\n" +
+            "\n".join("- " + x for x in calls) +
+            "\n\nMarket data from Yahoo Finance, fetched %d %s %d %02d:%02d:\n" % (
+                t.tm_mday, MONTHS[t.tm_mon - 1], t.tm_year, t.tm_hour, t.tm_min) +
+            "\n".join("- " + x for x in data))
+
+
+def teji_run():
+    """Have Claude check the next few waiting calls (called from the main loop; blocks while it runs)."""
+    global ai_busy, force_show, teji_ai_err, teji_retry_at, teji_report
+    batch = teji_queue[:TEJI_BATCH]
+    ai_busy = "teji"
+    free_sockets()
+    gc.collect()
+    t0 = time.monotonic()
+    try:
+        teji_screen.start(", ".join(c["sym"] for c in batch))
+        display.root_group = teji_screen.grp
+        question = teji_question(batch, teji_screen.progress)
+        txt, stop, use = claude_stream(TEJI_RULES, question, "low", len(batch), 8000,
+                                       teji_screen.progress)
+        ai_last_cost["teji"] = use
+        rows, teji_report = adv_parse(txt)
+        if not rows:
+            raise RuntimeError("Claude's answer had no verdict lines (%s)" % stop)
+        terms = {c["sym"]: c["t"] for c in batch}
+        rows = [r + [terms.get(r[0].upper(), "")] for r in rows]
+        del teji_queue[:len(batch)]
+        teji_screen.add(rows)
+        if _screen_on("teji", "advisor"):
+            try:
+                save_cfg()
+            except Exception:  # noqa: BLE001
+                pass
+        teji_ai_err = ""
+        force_show = "teji"
+        log_err("teji calls checked in %d s: %s" % (time.monotonic() - t0, ", ".join(r[0] for r in rows)))
+    except Exception as e:  # noqa: BLE001
+        log_err("teji calls failed after %d s: %r" % (time.monotonic() - t0, e))
+        msg = str(e) or repr(e)
+        if "X509" in msg or "-12288" in msg:
+            msg += " - upload anthropic_roots.pem next to code.py and restart the board"
+        teji_ai_err = "%s: %s" % (_hhmm(), msg[:250])
+        teji_screen.failed()
+        for c in batch:                         # try again in 10 minutes; give up on a call after 3 tries
+            c["n"] = c.get("n", 0) + 1
+        teji_queue[:] = [c for c in teji_queue if c.get("n", 0) < 3]
+        teji_retry_at = time.monotonic() + 600
+    finally:
+        ai_busy = ""
+        free_sockets()
 
 
 # ------------------------------------------------------------- night screensavers
@@ -4425,6 +5200,38 @@ def get_positions():
     return rows, day, len(rows)
 
 
+def carry_cnc_picks(rows):
+    """A delivery (CNC) buy picked as a position becomes a holding the next day: swap the
+    'SYM:CNC' pick (and its alert) for 'SYM', in the same place. Only once positions have loaded,
+    so a failed positions call doesn't look like a sold position."""
+    if pos_cache is None:
+        return
+    keys = set(r[0] for r in rows)
+    holdings = set(r[0] for r in rows if not r[2])
+    picks, alerts = stock_picks(), stock_alerts()
+    out, moved = [], []
+    for k in picks:
+        sym, _, prod = k.partition(":")
+        if prod == "CNC" and k not in keys and sym in holdings:
+            moved.append(sym)
+            if sym in alerts and k in alerts:
+                alerts.pop(k)                      # the holding already had its own alert: keep that one
+            elif k in alerts:
+                alerts[sym] = alerts.pop(k)
+            k = sym
+        if k not in out:
+            out.append(k)
+    if not moved:
+        return
+    CFG["STOCK_ALERTS"] = alerts
+    stocks_screen.set_picks(out)
+    try:
+        save_cfg()
+    except Exception as e:  # noqa: BLE001
+        log_err("saving picks failed: %r" % (e,))
+    log_err("My stocks: yesterday's delivery buys now follow the holding: " + ", ".join(moved))
+
+
 def get_portfolio():
     with requests.get(KITE_API + "/portfolio/holdings", headers=kite_headers(),
                       timeout=NET_TIMEOUT) as r:
@@ -4476,6 +5283,7 @@ def get_portfolio():
     day_pct = day / base * 100 if base else 0
     port_day_pct = day_pct
     heat_screen.update(heat_rows)
+    carry_cnc_picks(stock_rows + pos_rows)
     stocks_screen.update(stock_rows + pos_rows)
     global kite_was_in
     kite_was_in = True
@@ -5840,7 +6648,7 @@ def home(request: Request):
                 '<p><button style="padding:10px 18px">Send to board</button></p></form>')
         body = PAGE % ("Status: " + kite_status, link + form)
     body = body.replace("</body>", '<p style="margin-top:32px"><a href="/todo">To-do list</a> '
-                        '<a href="/stocks">My stocks</a> <a href="/ask">Ask AI</a> <a href="/anim">Animations</a> <a href="/presence">Presence</a> <a href="/desk">Desk time</a> <a href="/room">Room</a> <a href="/leds">LED ring</a> <a href="/settings">Settings</a></p>'
+                        '<a href="/stocks">My stocks</a> <a href="/teji">Teji Mandi</a> <a href="/ask">Ask AI</a> <a href="/advisor">Stock advisor</a> <a href="/anim">Animations</a> <a href="/presence">Presence</a> <a href="/desk">Desk time</a> <a href="/room">Room</a> <a href="/leds">LED ring</a> <a href="/settings">Settings</a></p>'
                         '<p style="margin-top:16px"><a href="/cricket" '
                         'style="background:#444">Cricket matches</a></p>'
                         '<p style="margin-top:16px"><a href="/rotate?on=%d" style="background:#444">'
@@ -5945,7 +6753,7 @@ def stat_debug(request: Request):
 # ------------------------------------------------------------- settings page
 SCREEN_LABELS = {"weather": "Weather", "portfolio": "Portfolio", "heatmap": "Holdings heatmap",
                  "markets": "Markets", "cricket": "Cricket", "stat": "Stat of the day",
-                 "news": "News", "trivia": "Trivia", "net": "Internet", "pet": "Pet", "todo": "To-do", "stocks": "My stocks", "ask": "Ask AI",
+                 "news": "News", "trivia": "Trivia", "net": "Internet", "pet": "Pet", "todo": "To-do", "stocks": "My stocks", "ask": "Ask AI", "advisor": "Stock advisor", "teji": "Teji calls",
                  "clock": "Big clock", "matrix": "Matrix rain", "fire": "Fire", "stars": "Starfield",
                  "plasma": "Aurora", "fireworks": "Fireworks", "mystify": "Mystify", "pipes": "Pipes",
                  "life": "Game of Life", "bounce": "Bouncing clock"}
@@ -6083,7 +6891,7 @@ def settings_html(msg=""):
                '<small>Change the town and leave the numbers alone to look them up. Needs a restart.</small>'
                % (esc(TOWN), esc(LAT), esc(LON)))
     ck = lambda k, d="on": " checked" if (cfg(k) or d) != "off" else ""  # noqa: E731
-    out.append('<h3>Sound</h3>%s'
+    out.append('<h3 id=sound>Sound</h3>%s'
                '<label><input type=checkbox name=BUZZER value=on%s>Buzzer on</label>'
                '<label><input type=checkbox name=BUZZ_SL value=on%s>Stop-loss hit</label>'
                '<label><input type=checkbox name=BUZZ_TGT value=on%s>Target hit</label>'
@@ -6091,6 +6899,8 @@ def settings_html(msg=""):
                '&#8377;<input type=text name=PROFIT_BEEP value="%s" style="width:70px"> profit</label>'
                '<label style="margin-left:24px"><input type=checkbox name=NTFY_PROFIT value=on%s>'
                '...and send a notification (ntfy topic from the My stocks page)</label>'
+               '<label><input type=checkbox name=BUZZ_TEJI value=on%s>New Teji Mandi buy / sell mail '
+               '(<a href="/teji">set up</a>)</label>'
                '<label><input type=checkbox name=BUZZ_WICKET value=on%s>Wicket in a match you follow</label>'
                '<label><input type=checkbox name=BUZZ_KITE value=on%s>Kite login expired</label>'
                '<label><input type=checkbox name=BUZZ_NIGHT value=on%s>Also in night mode</label>'
@@ -6102,7 +6912,7 @@ def settings_html(msg=""):
                                      '<small>Couldn\'t set up GPIO %s for the buzzer (see /debug).</small>'
                                      % esc(str(cfg("BUZZER_PIN") or "1"))),
                   ck("BUZZER"), ck("BUZZ_SL"), ck("BUZZ_TGT"), ck("BUZZ_PROFIT"),
-                  esc(str(profit_line() or "")), ck("NTFY_PROFIT"), ck("BUZZ_WICKET"), ck("BUZZ_KITE"),
+                  esc(str(profit_line() or "")), ck("NTFY_PROFIT"), ck("BUZZ_TEJI"), ck("BUZZ_WICKET"), ck("BUZZ_KITE"),
                   ck("BUZZ_NIGHT", "off"), esc(str(cfg("BUZZER_PIN") or "1")),
                   " &nbsp; ".join('<a href="/settings/buzz?s=%s">%s</a>' % (k, n) for k, n in SOUND_LABELS)))
     out.append('<h3 id=presence>Presence sensor</h3>'
@@ -6235,7 +7045,7 @@ def settings_save(request: Request):
         CFG["STAT_CLASS"] = g("STAT_CLASS")
     pb = (g("PROFIT_BEEP") or "").strip().replace(",", "")
     CFG["PROFIT_BEEP"] = pb if pb.isdigit() and int(pb) > 0 else "off"
-    for k in ("BUZZER", "BUZZ_SL", "BUZZ_TGT", "BUZZ_PROFIT", "NTFY_PROFIT", "BUZZ_WICKET", "BUZZ_KITE", "BUZZ_NIGHT",
+    for k in ("BUZZER", "BUZZ_SL", "BUZZ_TGT", "BUZZ_PROFIT", "NTFY_PROFIT", "BUZZ_TEJI", "BUZZ_WICKET", "BUZZ_KITE", "BUZZ_NIGHT",
               "PRESENCE", "PRES_GREET", "BUZZ_BREAK", "BUZZ_AWAY"):
         CFG[k] = "on" if g(k) else "off"
     CFG["AWAY_MINUTES"] = str(_num(g("AWAY_MINUTES"), 0, 240, 5))
@@ -6332,7 +7142,8 @@ def settings_reset(request: Request):
                                           'choice) and goes back to settings.toml. The board restarts.</p>'
                                           '<p><a href="/settings/reset?sure=1">Yes, reset</a> &nbsp; '
                                           '<a href="/settings">Cancel</a></p>'))
-    CFG = {k: v for k, v in CFG.items() if k in ("STOCK_PICKS", "STOCK_ALERTS", "NTFY_TOPIC")}  # set on /stocks
+    CFG = {k: v for k, v in CFG.items() if k in ("STOCK_PICKS", "STOCK_ALERTS", "NTFY_TOPIC",   # set on /stocks
+                                               "AIO_USER", "AIO_KEY", "TEJI_SEEN", "TEJI_NTFY")}  # /teji
     try:
         save_cfg()
         microcontroller.nvm[0] = 0
@@ -6570,7 +7381,8 @@ def leds_page(request: Request):
     tests = " &nbsp; ".join('<a href="/leds/do?fx=%s">%s</a>' % (k, n) for k, n in (
         ("rainbow", "Rainbow"), ("party", "Party"), ("police", "Police"), ("heartbeat", "Heartbeat"),
         ("sparkle", "Sparkle"), ("wicket", "Wicket"), ("profit", "Profit"), ("target", "Target"),
-        ("sl", "Stop-loss"), ("break", "Break"), ("hello", "Welcome")))
+        ("sl", "Stop-loss"), ("break", "Break"), ("hello", "Welcome"),
+        ("teji_buy", "Teji buy"), ("teji_sell", "Teji sell")))
     def _bctl(key, label, pct, presets):
         return ("<p><b>%s</b></p><p style='font-size:22px'><a href='/leds/do?%s=down'>&minus;</a> &nbsp;<b>%d%%</b>"
                 "&nbsp; <a href='/leds/do?%s=up'>+</a></p><p>%s</p>") % (label, key, pct, key, " &nbsp; ".join(
@@ -6672,184 +7484,246 @@ def leds_save(request: Request):
 
 
 # ------------------------------------------------------------- Desk timeline & insights page
+# The page is static; the browser fetches /desk.json (raw 5-minute bits for every stored day)
+# and draws the timelines, charts and insights itself, so switching ranges needs no reload.
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-WEEKDAYS_LONG = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 
 def _slot_hm(s):
     return "%d:%02d" % (s * 5 // 60, s * 5 % 60)
 
 
-def _hour_name(h):
-    """11 -> '11 AM-12 PM', 16 -> '4-5 PM'."""
-    b = (h + 1) % 24
-    sa, sb = ("AM" if h < 12 else "PM"), ("AM" if b < 12 else "PM")
-    ha, hb = 12 if h % 12 == 0 else h % 12, 12 if b % 12 == 0 else b % 12
-    return "%d-%d %s" % (ha, hb, sb) if sa == sb else "%d %s-%d %s" % (ha, sa, hb, sb)
+DESK_PAGE = r"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Desk time</title><style>
+:root{--bg:#07090d;--card:rgba(255,255,255,.035);--line:rgba(255,255,255,.08);--tx:#e6edf3;--mu:#7d8796;--dim:#4a5260;
+--on:#3ef0a0;--on2:#22c3e6;--away:#1c2330;--we:#a78bfa;--warn:#f5b84a;--bad:#ff6b81}
+*{box-sizing:border-box}html{background:var(--bg)}
+body{margin:0;color:var(--tx);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+background:radial-gradient(900px 500px at 85% -10%,rgba(34,195,230,.13),transparent 60%),radial-gradient(700px 400px at -10% 10%,rgba(62,240,160,.09),transparent 60%),var(--bg);min-height:100vh}
+.w{max-width:920px;margin:auto;padding:16px 16px 40px}
+a{color:var(--on2);text-decoration:none}.num{font-variant-numeric:tabular-nums;font-family:ui-monospace,"SF Mono",Menlo,monospace}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+h1{font-size:22px;margin:0;letter-spacing:.3px}h1 small{display:block;font-size:12px;color:var(--mu);font-weight:400;letter-spacing:1.5px;text-transform:uppercase}
+h2{font-size:12px;letter-spacing:1.6px;text-transform:uppercase;color:var(--mu);font-weight:600;margin:0 0 12px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:99px;border:1px solid var(--line);background:var(--card);font-size:13px}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--dim)}.pill.on .dot{background:var(--on);box-shadow:0 0 0 0 rgba(62,240,160,.6);animation:p 2s infinite}
+@keyframes p{70%{box-shadow:0 0 0 9px rgba(62,240,160,0)}100%{box-shadow:0 0 0 0 rgba(62,240,160,0)}}
+.seg{display:inline-flex;padding:3px;border-radius:99px;background:var(--card);border:1px solid var(--line)}
+.seg button{all:unset;cursor:pointer;padding:6px 14px;border-radius:99px;color:var(--mu);font-size:13px;transition:.2s}
+.seg button.on{background:linear-gradient(90deg,var(--on),var(--on2));color:#04130c;font-weight:600}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:14px;backdrop-filter:blur(6px)}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px}
+.kpi{padding:14px;display:flex;flex-direction:column;gap:4px;margin:0;position:relative;overflow:hidden}
+.kpi .l{font-size:11px;letter-spacing:1.4px;text-transform:uppercase;color:var(--mu)}.kpi .v{font-size:22px;font-weight:600}
+.kpi .s{font-size:12px;color:var(--mu)}.ring{position:absolute;right:12px;top:12px}
+.up{color:var(--on)}.down{color:var(--bad)}
+.tl{position:relative;height:44px;border-radius:10px;background:repeating-linear-gradient(135deg,rgba(255,255,255,.025) 0 6px,transparent 6px 12px);overflow:hidden;cursor:crosshair;touch-action:pan-y}
+.tl i{position:absolute;top:0;bottom:0}.tl .a{background:var(--away)}.tl .p{background:linear-gradient(180deg,var(--on),#1fae74);box-shadow:0 0 12px rgba(62,240,160,.35)}
+.tl .p.hl{background:linear-gradient(180deg,#fff,var(--on));z-index:2}
+.grid{position:absolute;inset:0;pointer-events:none;background-image:linear-gradient(90deg,rgba(255,255,255,.06) 1px,transparent 1px);background-size:12.5% 100%}
+.now{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--warn);box-shadow:0 0 10px var(--warn);z-index:3;pointer-events:none}
+.ax{position:relative;height:16px;font-size:10px;color:var(--dim);margin-top:4px}.ax span{position:absolute;transform:translateX(-50%)}
+.ax span:first-child{transform:none}.ax span:last-child{transform:translateX(-100%)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.chip{cursor:pointer;padding:5px 10px;border-radius:9px;border:1px solid var(--line);background:rgba(255,255,255,.03);font-size:12px;position:relative;overflow:hidden;transition:.15s}
+.chip:hover,.chip.on{border-color:var(--on);background:rgba(62,240,160,.08)}.chip b{font-weight:600}.chip em{font-style:normal;color:var(--mu);margin-left:6px}
+.chip.short{opacity:.55}.sub{color:var(--mu);font-size:13px;margin:10px 0 0}
+.ins{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.in{display:flex;gap:12px;align-items:flex-start;padding:12px;border-radius:12px;background:rgba(255,255,255,.025);border:1px solid var(--line)}
+.ic{flex:none;width:34px;height:34px;border-radius:10px;display:grid;place-items:center;font-size:16px;background:linear-gradient(135deg,rgba(62,240,160,.18),rgba(34,195,230,.18))}
+.in b{display:block;font-size:13px;margin-bottom:2px}.in span{color:var(--mu);font-size:13px}
+.rows{position:relative}.row{display:grid;grid-template-columns:80px 1fr 64px;gap:10px;align-items:center;padding:3px 0;cursor:pointer}
+.row .d{white-space:nowrap;font-size:12px;color:var(--mu)}.row .d.we{color:var(--dim)}.row.off .tl{opacity:.75}.row.off .tl .p{background:linear-gradient(180deg,var(--we),#7c5fd6);box-shadow:0 0 10px rgba(167,139,250,.35)}.off-b{font-size:9px;letter-spacing:1px;padding:0 4px;margin-left:4px;border-radius:4px;background:rgba(167,139,250,.15);color:var(--we)}.row.off .t{color:var(--we)}.rows.nowe .row.off{display:none}.tg{all:unset;cursor:pointer;font-size:11px;padding:3px 9px;border-radius:99px;border:1px solid var(--line);color:var(--mu);letter-spacing:0;text-transform:none}.tg.on{border-color:var(--we);color:var(--we)}.row .t{font-size:12px;text-align:right}
+.row .tl{height:20px;border-radius:6px}.rows.m .row .tl{height:12px;border-radius:4px}.rows.m .row{padding:2px 0}
+.row:hover .d{color:var(--tx)}.row.today .d{color:var(--on)}
+.det{grid-column:1/-1;padding:4px 0 10px 90px;display:none}.det.on{display:block}
+.xh{position:absolute;top:0;bottom:0;width:1px;background:rgba(255,255,255,.5);pointer-events:none;display:none;z-index:4}
+.xh span{position:absolute;top:-18px;left:50%;transform:translateX(-50%);font-size:10px;background:#fff;color:#000;padding:1px 5px;border-radius:4px}
+.cols{position:relative;display:flex;align-items:flex-end;gap:3px;height:140px;padding-top:16px}
+.band{position:absolute;top:0;bottom:0;background:rgba(34,195,230,.06);border-left:1px dashed rgba(34,195,230,.35);border-right:1px dashed rgba(34,195,230,.35);border-radius:6px}
+.col{flex:1;position:relative;height:100%;display:flex;align-items:flex-end;cursor:pointer}
+.col i{display:block;width:100%;border-radius:4px 4px 1px 1px;background:linear-gradient(180deg,var(--on2),rgba(34,195,230,.25));min-height:2px;transition:height .5s}
+.col.top i{background:linear-gradient(180deg,var(--on),rgba(62,240,160,.3));box-shadow:0 0 14px rgba(62,240,160,.35)}
+.col em{position:absolute;bottom:calc(var(--h) + 3px);left:50%;transform:translateX(-50%);font-size:10px;font-style:normal;color:var(--on)}
+.col:hover i{filter:brightness(1.4)}.lab{display:flex;gap:3px;font-size:10px;color:var(--dim);margin-top:4px}.lab div{flex:1;text-align:center}
+.wd{display:grid;grid-template-columns:62px 1fr 64px;gap:10px;align-items:center;margin:6px 0;font-size:12px}
+.wd .b{height:12px;border-radius:6px;background:rgba(255,255,255,.04);overflow:hidden}.wd .b i{display:block;height:100%;border-radius:6px;background:linear-gradient(90deg,var(--on2),var(--on));transition:width .5s}
+.wd.best span:first-child{color:var(--on)}.wd.off span:first-child{color:var(--we)}.wd.off .b i{background:linear-gradient(90deg,#7c5fd6,var(--we))}.wd .t{text-align:right}
+.two{display:grid;grid-template-columns:3fr 2fr;gap:14px}.two .card{margin:0}
+.lg{display:flex;gap:14px;font-size:12px;color:var(--mu);flex-wrap:wrap}.lg i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+#tip{position:fixed;pointer-events:none;z-index:9;background:rgba(12,16,22,.95);border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-size:12px;display:none;max-width:240px;box-shadow:0 8px 30px rgba(0,0,0,.5)}
+#tip b{display:block;font-size:13px}.warn{border-color:rgba(245,184,74,.4);color:var(--warn)}
+footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--mu);margin-top:18px}footer a{margin-left:14px}
+.empty{color:var(--mu);font-size:13px;padding:8px 0}
+@media(max-width:720px){.kpis{grid-template-columns:repeat(2,1fr)}.kpi .v{font-size:17px;white-space:nowrap}.kpi .l{letter-spacing:.8px}.ins,.two{grid-template-columns:1fr}.two{gap:14px}.row{grid-template-columns:72px 1fr 56px;gap:8px}#dax{margin:0 64px 4px 80px!important}.det{padding-left:0}}
+</style></head><body><div class=w>
+<header><h1><small>Presence sensor</small>Desk timeline</h1><span class=pill id=live><span class=dot></span><span id=lt>Connecting...</span></span></header>
+<div class="card warn" id=nok style="display:none">The timeline isn't being saved: an old, long to-do list still uses that memory. Clear some done tasks on the To-do page and restart.</div>
+<div class=kpis id=kpis></div>
+<div class=card><h2><span>Today</span><span class=num id=tsum style="text-transform:none;letter-spacing:0;color:var(--tx)"></span></h2><div id=today></div></div>
+<div style="display:flex;justify-content:space-between;align-items:center;margin:22px 0 12px;gap:10px;flex-wrap:wrap">
+<div class=seg id=rng><button data-n=7 class=on>Last 7 days</button><button data-n=30>Last 30 days</button></div>
+<div class=lg><span><i style="background:var(--on)"></i>At the desk</span><span><i style="background:var(--we)"></i>Weekend work</span><span><i style="background:var(--away)"></i>Away</span><span><i style="background:repeating-linear-gradient(135deg,#333 0 2px,transparent 2px 4px)"></i>No data</span></div></div>
+<div class=card><h2>What stands out</h2><div class=ins id=ins></div></div>
+<div class=card><h2><span>Day by day</span><span style="text-transform:none;letter-spacing:0;display:flex;gap:10px;align-items:center">Hover to compare &#xb7; tap for details <button class=tg id=wet>Hide weekends</button></span></h2><div class=ax id=dax style="margin:0 74px 4px 90px"></div><div class=rows id=rows></div></div>
+<div class=two><div class=card><h2>By hour <span style="text-transform:none;letter-spacing:0">workdays &#xb7; share of sensor-on time</span></h2><div class=cols id=cols></div><div class=lab id=clab></div></div>
+<div class=card><h2>By weekday <span style="text-transform:none;letter-spacing:0">average</span></h2><div id=wds></div></div></div>
+<footer><span>Kept on the board for 35 days in 5-minute steps.</span><span><a href="/desk.csv">Download CSV</a><a href="/presence">Presence sensor</a><a href="/">Back</a></span></footer>
+</div><div id=tip></div>
+<script>
+var D=null,R=7,DAYS=[],T0=Date.now(),$=function(i){return document.getElementById(i)},tip=$("tip");
+var WD=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"],WDL=["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"],
+MO=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+function z(n){return(n<10?"0":"")+n}
+function hm(s){return(s*5/60|0)+":"+z(s*5%60)}
+function dur(m){m=Math.round(m);return m>=60?(m/60|0)+"h "+z(m%60)+"m":m+" min"}
+function hn(h){var b=(h+1)%24,sa=h<12?"AM":"PM",sb=b<12?"AM":"PM",a=h%12||12,c=b%12||12;return sa==sb?a+"-"+c+" "+sb:a+" "+sa+"-"+c+" "+sb}
+function med(x){x=x.slice().sort(function(a,b){return a-b});return x.length?x[x.length>>1]:null}
+function bytes(h){var o=[];for(var i=0;i<h.length;i+=2)o.push(parseInt(h.substr(i,2),16));return o}
+function decode(r){var pb=bytes(r[5]),kb=bytes(r[6]),p=[],k=[],s,h;for(s=0;s<288;s++){h=s/6|0;p.push(pb[s>>3]>>(s&7)&1);k.push(kb[h>>3]>>(h&7)&1)}
+ var d={n:r[0],y:r[1],m:r[2],d:r[3],w:r[4],p:p,k:k,min:0};d.min=p.reduce(function(a,b){return a+b},0)*5;d.runs=sit(p);return d}
+function sit(p){var o=[],st=null,g=0,l=0;for(var s=0;s<289;s++){var x=s<288&&p[s];if(x){if(st===null)st=s;g=0;l=s}else if(st!==null){if(++g>1){o.push([st,l]);st=null;g=0}}}return o}
+function state(d,s){return d.p[s]?2:d.k[s]?1:0}
+function lbl(d){return WD[d.w]+" "+d.d}
+function bar(d,cls){var h="",s=0;while(s<288){var t=state(d,s),e=s;while(e<288&&state(d,e)==t)e++;
+ if(t)h+="<i class="+(t==2?"p":"a")+" data-a="+s+" data-b="+(e-1)+" style='left:"+(s/2.88)+"%;width:"+((e-s)/2.88)+"%'></i>";s=e}
+ return"<div class='tl "+(cls||"")+"'>"+h+"<div class=grid></div></div>"}
+function axis(){var h="";for(var i=0;i<=24;i+=3)h+="<span style='left:"+(i/24*100)+"%'>"+i+"</span>";return h}
+function runOf(d,s){for(var i=0;i<d.runs.length;i++)if(s>=d.runs[i][0]-1&&s<=d.runs[i][1]+1)return d.runs[i];return null}
+function showTip(e,html){tip.innerHTML=html;tip.style.display="block";var x=e.clientX+14,y=e.clientY+14,w=tip.offsetWidth,hh=tip.offsetHeight;
+ if(x+w>innerWidth-8)x=e.clientX-w-14;if(y+hh>innerHeight-8)y=e.clientY-hh-14;tip.style.left=x+"px";tip.style.top=y+"px"}
+function hide(){tip.style.display="none"}
+function slotAt(el,e){var r=el.getBoundingClientRect();return Math.max(0,Math.min(287,((e.clientX-r.left)/r.width*288)|0))}
+function slotTip(d,s){var t=state(d,s),r=runOf(d,s),m=s*5,
+ h="<b>"+lbl(d)+" "+MO[d.m-1]+" \u00b7 "+(m/60|0)+":"+z(m%60)+"</b>"+(t==2?"<span class=up>At the desk</span>":t==1?"Away":"<span style='color:var(--dim)'>No data</span>");
+ if(r&&t==2)h+="<br>Sitting "+hm(r[0])+"\u2013"+hm(r[1]+1)+" ("+dur((r[1]-r[0]+1)*5)+")";return h}
+function nowMin(){return D?(D.now+(Date.now()-T0)/60000)%1440:0}
 
+function stats(days){var st={n:days.length,total:0,hp:[],hk:[],wm:[0,0,0,0,0,0,0],wn:[0,0,0,0,0,0,0],starts:[],ends:[],lg:[0],nr:0,rm:0},i;
+ for(i=0;i<24;i++){st.hp.push(0);st.hk.push(0)}
+ days.forEach(function(d){st.total+=d.min;st.wm[d.w]+=d.min;st.wn[d.w]++;
+  for(var s=0;s<288;s++)if(d.k[s]){st.hk[s/12|0]++;if(d.p[s])st.hp[s/12|0]++}
+  if(d.runs.length){st.starts.push(d.runs[0][0]);st.ends.push(d.runs[d.runs.length-1][1]);
+   d.runs.forEach(function(r){var m=(r[1]-r[0]+1)*5;st.nr++;st.rm+=m;if(m>st.lg[0])st.lg=[m,d,r[0],r[1]]})}});
+ st.avg=st.n?st.total/st.n:0;st.a=med(st.starts);st.b=med(st.ends);return st}
 
-def _mins(m):
-    m = int(m)
-    return "%dh %02dm" % (m // 60, m % 60) if m >= 60 else "%d min" % m
+function ring(f){var c=2*Math.PI*16,v=Math.min(1,f);
+ return"<svg class=ring width=40 height=40 viewBox='0 0 40 40'><circle cx=20 cy=20 r=16 fill=none stroke='rgba(255,255,255,.08)' stroke-width=4 /><circle cx=20 cy=20 r=16 fill=none stroke='url(#g)' stroke-width=4 stroke-linecap=round stroke-dasharray='"+(c*v)+" "+c+"' transform='rotate(-90 20 20)'/><defs><linearGradient id=g><stop offset=0 stop-color='#3ef0a0'/><stop offset=1 stop-color='#22c3e6'/></linearGradient></defs></svg>"}
+function kpi(l,v,s,x){return"<div class='card kpi'>"+(x||"")+"<span class=l>"+l+"</span><span class='v num'>"+v+"</span><span class=s>"+s+"</span></div>"}
 
+function renderToday(st){var t=DAYS.filter(function(d){return d.n==D.today})[0],el=$("today");
+ if(!t){el.innerHTML="<p class=empty>Nothing recorded yet today.</p>";$("tsum").textContent="";return t}
+ var nm=nowMin(),runs=t.runs;
+ el.innerHTML=bar(t,"big")+"<div class=ax>"+axis()+"</div><div class=chips>"+(runs.map(function(r,i){var m=(r[1]-r[0]+1)*5;
+  return"<span class='chip"+(m<=10?" short":"")+"' data-i="+i+"><b class=num>"+hm(r[0])+"\u2013"+hm(r[1]+1)+"</b><em>"+dur(m)+"</em></span>"}).join("")||"<span class=empty>No sittings yet.</span>")+"</div>"+
+  (runs.length?"<p class=sub>"+runs.length+" sitting"+(runs.length>1?"s":"")+" \u00b7 first sat down "+hm(runs[0][0])+" \u00b7 last seen "+hm(runs[runs.length-1][1]+1)+(t.w>4?" \u00b7 off day":st.avg?" \u00b7 "+Math.round(t.min*100/st.avg)+"% of your workday average":"")+"</p>":"");
+ var tl=el.querySelector(".tl");tl.style.height="52px";
+ tl.insertAdjacentHTML("beforeend","<div class=now style='left:"+(nm/14.4)+"%'></div>");
+ $("tsum").textContent=dur(t.min)+" so far";
+ hook(tl,t);
+ el.querySelectorAll(".chip").forEach(function(c){c.onclick=function(){var r=runs[+c.dataset.i],on=!c.classList.contains("on");
+  el.querySelectorAll(".chip").forEach(function(x){x.classList.remove("on")});tl.querySelectorAll(".p").forEach(function(x){
+  x.classList.toggle("hl",on&&+x.dataset.a<=r[1]&&+x.dataset.b>=r[0])});if(on)c.classList.add("on")}});
+ return t}
 
-def _bar(pres, known, height=18):
-    """A 24-hour bar: green = at the desk, grey = away, blank = no data."""
-    parts, s = [], 0
-    while s < 288:
-        st = 2 if pres[s] else (1 if known[s] else 0)
-        e = s
-        while e < 288 and (2 if pres[e] else (1 if known[e] else 0)) == st:
-            e += 1
-        col = ("transparent", "#3a3f47", "#2fbf71")[st]
-        parts.append("<i style='width:%.3f%%;background:%s'></i>" % ((e - s) * 100 / 288, col))
-        s = e
-    return "<div class=bar style='height:%dpx'>%s</div>" % (height, "".join(parts))
+function hook(tl,d,xh,box){tl.addEventListener("pointermove",function(e){var s=slotAt(tl,e);showTip(e,slotTip(d,s));
+  if(xh){var r=tl.getBoundingClientRect(),b=box.getBoundingClientRect(),x=r.left-b.left+(s+.5)/288*r.width;xh.style.display="block";xh.style.left=x+"px";xh.firstChild.textContent=hm(s)}});
+ tl.addEventListener("pointerleave",function(){hide();if(xh)xh.style.display="none"})}
 
+function isWe(d){return d.w>4}
+function render(){var all=DAYS,done=all.filter(function(d){return d.n!=D.today}).slice(-R),
+ shown=all.filter(function(d){return d.n>D.today-R-1}),wk=done.filter(function(d){return!isWe(d)}),we=done.filter(isWe),
+ st=stats(wk),sw=stats(we),prev=null;
+ if(R==7)prev=stats(all.filter(function(d){return d.n<D.today-7&&d.n>=D.today-14&&!isWe(d)}));
+ var ref=all[all.length-1],wcal=0;   // weekend days on the calendar in the range (with or without data)
+ if(ref)for(var n=D.today-R;n<D.today;n++)if(((ref.w+n-ref.n)%7+7)%7>4)wcal++;
+ sw.cal=wcal;sw.worked=we.filter(function(d){return d.min>0}).length;
+ var t=renderToday(st),delta="",off=t&&isWe(t);
+ if(prev&&prev.n&&prev.avg){var p=Math.round((st.avg-prev.avg)*100/prev.avg);delta="<span class="+(p>=0?"up":"down")+">"+(p>=0?"\u25b2 ":"\u25bc ")+Math.abs(p)+"%</span> vs week before"}
+ var lg=st.lg;
+ $("kpis").innerHTML=kpi(off?"Today \u00b7 off day":"Today",t?dur(t.min):"\u2013",off?(t.min?"<span style='color:var(--we)'>weekend bonus time</span>":"enjoy the day off"):st.avg&&t?Math.round(t.min*100/st.avg)+"% of a usual workday":"so far",t&&st.avg&&!off?ring(t.min/st.avg):"")+
+  kpi("Workday average",st.n?dur(st.avg):"\u2013",delta||(st.n+" workday"+(st.n==1?"":"s")+" \u00b7 "+dur(st.total)+" total"))+
+  kpi("Usual workday",st.a!==null?hm(st.a)+"<span style='color:var(--mu)'> \u2192 </span>"+hm(st.b+1):"\u2013","typical start \u2192 finish, Mon\u2013Fri")+
+  kpi("Longest sitting",lg[1]?dur(lg[0]):"\u2013",lg[1]?WD[lg[1].w]+" "+lg[1].d+" "+MO[lg[1].m-1]+", "+hm(lg[2])+"\u2013"+hm(lg[3]+1):"no sittings yet");
+ insights(st,sw);days(shown);hours(st);wdays(st,sw)}
 
-def desk_stats(days):
-    """Numbers for a list of (day, pres, known)."""
-    st = {"n": len(days), "total": 0, "per_day": [], "hour_p": [0] * 24, "hour_k": [0] * 24,
-          "wd_min": [0] * 7, "wd_n": [0] * 7, "starts": [], "ends": [], "longest": (0, None, None, None)}
-    for d, pres, known in days:
-        m = sum(pres) * 5
-        st["total"] += m
-        st["per_day"].append((d, m))
-        wd = day_date(d).tm_wday
-        st["wd_min"][wd] += m
-        st["wd_n"][wd] += 1
-        for sl in range(288):
-            if known[sl]:
-                st["hour_k"][sl // 12] += 1
-                if pres[sl]:
-                    st["hour_p"][sl // 12] += 1
-        runs = tl_sittings(pres)
-        if runs:
-            st["starts"].append(runs[0][0])
-            st["ends"].append(runs[-1][1])
-            for a, b in runs:
-                if (b - a + 1) * 5 > st["longest"][0]:
-                    st["longest"] = ((b - a + 1) * 5, d, a, b)
-    return st
+function insights(st,sw){var o=[];
+ if(!st.n&&!sw.n){$("ins").innerHTML="<p class=empty>No data yet. The timeline fills in while the presence sensor is working.</p>";return}
+ var pct=[];for(var h=0;h<24;h++)if(st.hk[h]>=6)pct.push([st.hp[h]*100/st.hk[h]|0,h]);
+ var top=pct.slice().sort(function(a,b){return b[0]-a[0]}).slice(0,3).filter(function(x){return x[0]>0});
+ if(top.length)o.push(["\u26a1","Peak hours",top.map(function(x){return hn(x[1])+" ("+x[0]+"%)"}).join(", ")]);
+ if(st.a!==null){var lo=st.a/12|0,hi=st.b/12|0,ins=pct.filter(function(x){return x[1]>lo&&x[1]<hi});
+  if(ins.length){var q=ins.reduce(function(a,b){return b[0]<a[0]?b:a});o.push(["\u2615","Quietest stretch",hn(q[1])+" \u2014 only "+q[0]+"% at the desk inside your usual day"])}}
+ var wd=[];for(var i=0;i<5;i++)if(st.wn[i])wd.push([st.wm[i]/st.wn[i],i]);
+ if(wd.length>=2){wd.sort(function(a,b){return b[0]-a[0]});var a=wd[0],b=wd[wd.length-1];o.push(["\ud83d\udcc5","Busiest vs lightest workday",WDL[a[1]]+" ("+dur(a[0])+") vs "+WDL[b[1]]+" ("+dur(b[0])+")"])}
+ if(st.nr)o.push(["\u23f1","Sitting rhythm","Avg sitting "+dur(st.rm/st.nr)+", "+(st.nr/st.n).toFixed(1)+" sittings a day"]);
+ if(st.starts.length>=3){var sd=0,m=st.starts.reduce(function(a,b){return a+b},0)/st.starts.length;st.starts.forEach(function(x){sd+=(x-m)*(x-m)});
+  sd=Math.sqrt(sd/st.starts.length)*5;o.push(["\ud83c\udfaf","Start-time consistency",(sd<45?"Steady":sd<90?"Fairly regular":"All over the place")+" \u2014 first sit-down varies by \u00b1"+dur(sd)])}
+ if(sw.cal){var wt=sw.worked?"Worked "+sw.worked+" of "+sw.cal+" weekend days \u00b7 "+dur(sw.total)+" in all ("+dur(sw.total/sw.worked)+" on a day you did)":"Fully off on all "+sw.cal+" weekend days \u2014 nice";
+  o.push([sw.worked?"\ud83c\udf19":"\ud83c\udf34","Weekends",wt])}
+ o.push(["\u03a3","Total",dur(st.total+sw.total)+" \u2014 "+dur(st.total)+" on "+st.n+" workday"+(st.n==1?"":"s")+(sw.total?", "+dur(sw.total)+" on weekends":"")]);
+ $("ins").innerHTML=o.map(function(x){return"<div class=in><div class=ic>"+x[0]+"</div><div><b>"+x[1]+"</b><span>"+x[2]+"</span></div></div>"}).join("")}
 
+var HW=false;try{HW=localStorage.deskHW=="1"}catch(_){}
+function days(shown){var box=$("rows");box.className="rows"+(R>7?" m":"")+(HW?" nowe":"");$("wet").classList.toggle("on",HW);$("wet").textContent=HW?"Show weekends":"Hide weekends";$("dax").innerHTML=axis();
+ if(!shown.length){box.innerHTML="<p class=empty>No days recorded yet.</p>";return}
+ var list=shown.slice().reverse();
+ box.innerHTML="<div class=xh><span></span></div>"+list.map(function(d,i){return"<div class='row"+(d.n==D.today?" today":"")+(isWe(d)?" off":"")+"' data-i="+i+"><span class='d"+(d.w>4?" we":"")+"'>"+(d.n==D.today?"Today":lbl(d))+(isWe(d)?"<span class=off-b>OFF</span>":"")+"</span>"+bar(d)+"<span class='t num'>"+dur(d.min)+"</span><div class=det></div></div>"}).join("");
+ var xh=box.firstChild;
+ box.querySelectorAll(".row").forEach(function(row){var d=list[+row.dataset.i];hook(row.querySelector(".tl"),d,xh,box);
+  row.onclick=function(e){var det=row.querySelector(".det");if(det.contains(e.target))return;var on=!det.classList.contains("on");
+   box.querySelectorAll(".det").forEach(function(x){x.classList.remove("on")});if(!on)return;
+   var r=d.runs,lg=r.reduce(function(a,b){return b[1]-b[0]>a[1]-a[0]?b:a},r[0]||[0,-1]);
+   det.innerHTML=r.length?"<div class=chips style='margin-top:4px'>"+r.map(function(x){var m=(x[1]-x[0]+1)*5;return"<span class='chip"+(m<=10?" short":"")+"'><b class=num>"+hm(x[0])+"\u2013"+hm(x[1]+1)+"</b><em>"+dur(m)+"</em></span>"}).join("")+
+    "</div><p class=sub>"+r.length+" sittings \u00b7 "+hm(r[0][0])+" \u2192 "+hm(r[r.length-1][1]+1)+" \u00b7 longest "+dur((lg[1]-lg[0]+1)*5)+"</p>":"<p class=sub>No sittings this day.</p>";
+   det.classList.add("on")}})}
 
-def _median(xs):
-    xs = sorted(xs)
-    return xs[len(xs) // 2] if xs else None
+function hours(st){var c=$("cols");if(!st.n){c.innerHTML="<p class=empty>No data yet.</p>";$("clab").innerHTML="";return}
+ var v=[],h;for(h=0;h<24;h++)v.push(st.hk[h]?st.hp[h]*100/st.hk[h]|0:0);
+ var top=v.slice().sort(function(a,b){return b-a})[2]||1,mx=Math.max.apply(null,v)||1,band="";
+ if(st.a!==null)band="<div class=band style='left:"+(st.a/288*100)+"%;width:"+((st.b+1-st.a)/288*100)+"%'></div>";
+ c.innerHTML=band+v.map(function(p,h){var ht=Math.max(1.5,p/mx*100);return"<div class='col"+(p>=top&&p>0?" top":"")+"' data-h="+h+" style='--h:"+ht+"%'><i style='height:"+ht+"%'></i>"+(p>=top&&p>0?"<em>"+p+"%</em>":"")+"</div>"}).join("");
+ c.querySelectorAll(".col").forEach(function(el){var h=+el.dataset.h;el.onpointermove=function(e){showTip(e,"<b>"+hn(h)+"</b>"+v[h]+"% at the desk<br><span style='color:var(--mu)'>"+dur(st.hp[h]*5)+" of "+dur(st.hk[h]*5)+" sensor-on</span>")};el.onpointerleave=hide});
+ var l="";for(h=0;h<24;h++)l+="<div>"+(h%3?"":h)+"</div>";$("clab").innerHTML=l}
 
+function wdays(st,sw){var o=[],v=[],mx=0,best=-1,i,a;
+ for(i=0;i<7;i++){var x=i>4?sw:st;v.push(x.wn[i]?x.wm[i]/x.wn[i]:null);if(v[i]>mx)mx=v[i];if(i<5&&v[i]!=null&&(best<0||v[i]>v[best]))best=i}
+ for(i=0;i<7;i++){a=v[i]||0;o.push("<div class='wd"+(i==best?" best":"")+(i>4?" off":"")+"'><span>"+WD[i]+(i>4?"<span class=off-b>OFF</span>":"")+"</span><div class=b><i style='width:"+(mx?a*100/mx:0)+"%'></i></div><span class='t num'>"+(v[i]!=null?dur(a):"\u2013")+"</span></div>")}
+ $("wds").innerHTML=st.n||sw.n?o.join(""):"<p class=empty>No data yet.</p>"}
 
-def desk_insights(st, prev=None):
-    """Plain-English findings."""
-    out = []
-    if not st["n"]:
-        return ["No data yet. The timeline fills in while the presence sensor is working."]
-    avg = st["total"] / st["n"]
-    line = "At the desk %s a day on average (%s in total, %d day%s with data)." % (
-        _mins(avg), _mins(st["total"]), st["n"], "" if st["n"] == 1 else "s")
-    if prev and prev["n"]:
-        pavg = prev["total"] / prev["n"]
-        if pavg:
-            line += " That's %+d%% vs the week before." % round((avg - pavg) * 100 / pavg)
-    out.append(line)
-    a, b = _median(st["starts"]), _median(st["ends"])
-    if a is not None:
-        out.append("You usually sit down around %s and finish around %s." % (_slot_hm(a), _slot_hm(b + 1)))
-    pct = [(st["hour_p"][h] * 100 // st["hour_k"][h], h) for h in range(24) if st["hour_k"][h] >= 6]
-    if pct:
-        top = sorted(pct, reverse=True)[:3]
-        top = [x for x in top if x[0] > 0]
-        if top:
-            out.append("Most active: " + ", ".join("%s (%d%%)" % (_hour_name(h), p) for p, h in top) + ".")
-        if a is not None:
-            lo_h, hi_h = a // 12, b // 12
-            inside = [x for x in pct if lo_h < x[1] < hi_h]
-            if inside:
-                p, h = min(inside)
-                out.append("Quietest hour inside your usual day: %s (%d%% at the desk)." % (_hour_name(h), p))
-    wd = [(st["wd_min"][i] / st["wd_n"][i], i) for i in range(7) if st["wd_n"][i]]
-    if len(wd) >= 2:
-        hi, lo = max(wd), min(wd)
-        out.append("Busiest day: %s (%s on average). Lightest: %s (%s)." % (
-            WEEKDAYS_LONG[hi[1]], _mins(hi[0]), WEEKDAYS_LONG[lo[1]], _mins(lo[0])))
-    m, d, x, y = st["longest"]
-    if d is not None:
-        t = day_date(d)
-        out.append("Longest sitting: %s on %s %d %s, %s-%s." % (
-            _mins(m), WEEKDAYS[t.tm_wday], t.tm_mday, MONTHS[t.tm_mon - 1], _slot_hm(x), _slot_hm(y + 1)))
-    return out
-
-
-DESK_CSS = """<style>body{font-family:sans-serif;background:#111;color:#ddd;padding:14px;max-width:760px;margin:auto}
-a{color:#8ab4f8}.bar{display:flex;background:#1b1d21;border-radius:4px;overflow:hidden;width:100%%}
-.bar i{display:block;height:100%%}.row{display:flex;align-items:center;gap:8px;margin:3px 0}
-.row b{width:58px;font-weight:normal;font-size:13px;color:#aaa}.row span{width:62px;text-align:right;font-size:13px}
-.ax{display:flex;justify-content:space-between;font-size:11px;color:#777;margin-left:66px;margin-right:70px}
-.tabs a{margin-right:10px;padding:5px 12px;border-radius:14px;background:#2a2d33;text-decoration:none}
-.tabs a.on{background:#2fbf71;color:#111}.cols{display:flex;align-items:flex-end;gap:2px;height:110px}
-.cols div{flex:1;background:#2fbf71;border-radius:2px 2px 0 0;min-height:1px}
-.lab{display:flex;gap:2px;font-size:10px;color:#777}.lab div{flex:1;text-align:center}
-li{margin:5px 0}.note{color:#999;font-size:13px}</style>"""
+function load(){fetch("/desk.json").then(function(r){return r.json()}).then(function(j){D=j;T0=Date.now();DAYS=j.days.map(decode);$("nok").style.display=j.ok?"none":"block";render()}).catch(function(){})}
+function live(){fetch("/presence.json").then(function(r){return r.json()}).then(function(d){var p=$("live"),t=$("lt");
+ if(!d.on){p.className="pill";t.textContent="Sensor off"}else if(d.here){p.className="pill on";t.textContent="At the desk"+(d.sitting!=null?" \u00b7 "+dur(d.sitting/60):"")}
+ else{p.className="pill";t.textContent="Away"}}).catch(function(){$("lt").textContent="Offline"})}
+$("rng").onclick=function(e){var b=e.target.closest("button");if(!b)return;R=+b.dataset.n;
+ this.querySelectorAll("button").forEach(function(x){x.classList.toggle("on",x==b)});try{localStorage.deskR=R}catch(_){}if(D)render()};
+try{if(localStorage.deskR==30)$("rng").children[1].click()}catch(_){}
+$("wet").onclick=function(){HW=!HW;try{localStorage.deskHW=HW?"1":"0"}catch(_){}if(D)render()};
+load();live();setInterval(function(){if(!document.hidden)live()},15000);setInterval(function(){if(!document.hidden)load()},120000);
+document.addEventListener("scroll",hide,{passive:true});
+</script></body></html>"""
 
 
 @server.route("/desk")
 def desk_page(request: Request):
-    rng = request.query_params.get("range", safe=False) or "week"
-    n = 30 if rng == "month" else 7
-    days = tl_history(n + 1)                   # today plus the n days before it
-    done = [x for x in days if x[0] != tl_day]  # insights use whole days only
-    done = done[-n:]
-    prev = desk_stats([x for x in tl_history(15) if x[0] < tl_day - 7]) if n == 7 and tl_day else None
-    st = desk_stats(done)
-    h = ["<!doctype html><html><head><meta name=viewport content='width=device-width'><title>Desk time</title>",
-         DESK_CSS % (), "</head><body><h2>Desk timeline</h2>"]
-    if not tl_ok:
-        h.append("<p class=note>The timeline isn't being saved: an old, long to-do list still uses that memory. "
-                 "Clear some done tasks on the To-do page and restart.</p>")
-    # today
-    today = [x for x in days if x[0] == tl_day]
-    h.append("<h3>Today</h3>")
-    if today:
-        _, pres, known = today[0]
-        h.append(_bar(pres, known, 26))
-        h.append("<div class=ax style='margin:0'><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div>")
-        runs = tl_sittings(pres)
-        h.append("<p>At the desk %s so far.</p><ul>" % _mins(sum(pres) * 5))
-        h.append("".join("<li>%s-%s &nbsp; <span class=note>%s</span></li>" % (
-            _slot_hm(a), _slot_hm(b + 1), _mins((b - a + 1) * 5)) for a, b in runs) or "<li class=note>No sittings yet.</li>")
-        h.append("</ul>")
-    else:
-        h.append("<p class=note>Nothing recorded yet today.</p>")
-    # range
-    h.append("<p class=tabs><a href='/desk?range=week'%s>Last 7 days</a><a href='/desk?range=month'%s>Last 30 days</a></p>"
-             % (" class=on" if n == 7 else "", " class=on" if n == 30 else ""))
-    h.append("<h3>What stands out</h3><ul>%s</ul>" % "".join("<li>%s</li>" % esc(x) for x in desk_insights(st, prev)))
-    h.append("<h3>Day by day</h3><div class=ax><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div>")
-    for d, pres, known in reversed(days):
-        t = day_date(d)
-        h.append("<div class=row><b>%s %d</b>%s<span>%s</span></div>" % (
-            WEEKDAYS[t.tm_wday], t.tm_mday, _bar(pres, known), _mins(sum(pres) * 5)))
-    if not days:
-        h.append("<p class=note>No days recorded yet.</p>")
-    # hour profile
-    if st["n"]:
-        h.append("<h3>When you're at the desk (by hour)</h3><p class=note>Share of each hour you were at the desk, "
-                 "counting only time the sensor was on.</p><div class=cols>")
-        for hr in range(24):
-            k = st["hour_k"][hr]
-            p = st["hour_p"][hr] * 100 // k if k else 0
-            h.append("<div title='%s: %d%%' style='height:%d%%'></div>" % (_hour_name(hr), p, max(p, 1)))
-        h.append("</div><div class=lab>%s</div>" % "".join("<div>%s</div>" % (hr if hr % 3 == 0 else "") for hr in range(24)))
-        h.append("<h3>By weekday (average)</h3>")
-        mx = max([st["wd_min"][i] / st["wd_n"][i] for i in range(7) if st["wd_n"][i]] or [1]) or 1
-        for i in range(7):
-            if st["wd_n"][i]:
-                v = st["wd_min"][i] / st["wd_n"][i]
-                h.append("<div class=row><b>%s</b><div class=bar style='height:14px'><i style='width:%d%%;background:#2fbf71'>"
-                         "</i></div><span>%s</span></div>" % (WEEKDAYS[i], v * 100 / mx, _mins(v)))
-    h.append("<p class=note>Kept on the board for %d days, in 5-minute steps. Grey = away, blank = no data "
-             "(board off or sensor off). <a href='/desk.csv'>Download as CSV</a></p>" % TL_DAYS)
-    h.append("<p><a href='/presence'>Presence sensor</a> &nbsp; <a href='/'>Back</a></p></body></html>")
-    return Response(request, "".join(h), content_type="text/html")
+    return Response(request, DESK_PAGE, content_type="text/html")
+
+
+@server.route("/desk.json")
+def desk_json(request: Request):
+    """Every stored day as [day number, year, month, day, weekday, at-desk bits (hex), sensor-on bits (hex)]."""
+    out = []
+    if tl_day is not None:
+        for d in range(tl_day - TL_DAYS + 1, tl_day + 1):
+            rec = tl_rec if d == tl_day else tl_read(d)
+            if rec is None or not any(rec[38:TL_REC]):
+                continue
+            t = day_date(d)
+            out.append([d, t.tm_year, t.tm_mon, t.tm_mday, t.tm_wday,
+                        "".join("%02x" % b for b in rec[2:38]), "".join("%02x" % b for b in rec[38:TL_REC])])
+    t = time.localtime()
+    return Response(request, json.dumps({"ok": tl_ok, "today": tl_day, "now": t.tm_hour * 60 + t.tm_min, "days": out}),
+                    content_type="application/json")
 
 
 @server.route("/desk.csv")
@@ -7109,29 +7983,81 @@ def anim_play(request: Request):
     return _page(request, '<!doctype html><meta http-equiv="refresh" content="0;url=/anim">')
 
 
-# ------------------------------------------------------------- Ask AI page
+# ------------------------------------------------------------- Ask AI + Stock advisor pages
 ASK_CSS = ("textarea{width:100%%;box-sizing:border-box;font-size:17px;padding:10px;background:#1c1c1c;"
            "color:#eee;border:1px solid #444;border-radius:8px;font-family:inherit}"
-           ".q{color:#8ab4f8;margin:14px 0 4px}.a{font-size:17px;line-height:1.45;white-space:pre-wrap}")
+           ".q{color:#f0b49a;margin:14px 0 4px}.a{font-size:17px;line-height:1.45;white-space:pre-wrap}"
+           ".v{display:flex;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid #222}"
+           ".v b{min-width:110px}.tag{padding:3px 9px;border-radius:10px;font-size:13px;color:#fff}"
+           ".RECOMMEND{background:#1e8e4e}.REJECT{background:#b03a3a}.NODATA{background:#555}"
+           ".v small{color:#999}.rep{white-space:pre-wrap;font-size:15px;line-height:1.5;background:#181818;"
+           "padding:12px;border-radius:8px}")
+
+
+def _ai_page(title, body, refresh=False):
+    page = SET_PAGE.replace("Dashboard settings</title>", "%s</title>" % title).replace(
+        "<h2>Dashboard settings</h2>", "<h2>%s</h2>" % title).replace("</style>", ASK_CSS + "</style>")
+    if refresh:                                   # while Claude works: look again in a few seconds
+        page = page.replace("<title>", '<meta http-equiv="refresh" content="5"><title>', 1)
+    return page % body
+
+
+def _ai_notes(kind):
+    out = []
+    if not CLAUDE_KEY:
+        out.append('<div class=note>Add <b>ANTHROPIC_API_KEY = "sk-ant-..."</b> to settings.toml on the board, '
+                   'then restart it. The key is never shown on these pages.</div>')
+    if ai_err[kind]:
+        out.append('<div class=note>That didn\'t work: %s<br>The board still shows the last answer.</div>'
+                   % esc(ai_err[kind]))
+    busy = ai_busy == kind or (ai_job is not None and ai_job["kind"] == kind)
+    if busy:
+        out.append('<div class=note>Claude is working on it - this page refreshes by itself. '
+                   'The board shows the progress.</div>')
+    return out, busy
+
+
+def _ai_cost(kind):
+    """'Last request ~$0.02 ... This month ~$1.20 over 40 requests' (estimates)."""
+    bits = []
+    u = ai_last_cost.get(kind)
+    if u:
+        bits.append("Last request ~$%.3f (%d tokens in, %d out, %d web search%s)" % (
+            u.get("usd", 0), u["in"], u["out"], u["search"], "" if u["search"] == 1 else "es"))
+    sp = CFG.get("AI_SPEND")
+    if isinstance(sp, list) and len(sp) == 3:
+        bits.append("%s so far: ~$%.2f over %d request%s (all Claude requests)" % (
+            sp[0], sp[1], sp[2], "" if sp[2] == 1 else "s"))
+    return ('<p><small>%s &middot; estimates; the Anthropic Console has the real bill.</small></p>'
+            % " &middot; ".join(bits)) if bits else ""
+
+
+def _ai_queue(kind, q, news=False):
+    global ai_job
+    if not CLAUDE_KEY or ai_busy or ai_job is not None:
+        return False
+    ai_job = {"kind": kind, "q": q, "news": news}
+    ai_err[kind] = ""
+    return True
 
 
 def ask_html(msg=""):
-    out = ['<div class=note>%s</div>' % msg] if msg else []
-    out.append('<p><a href="/">&larr; Back</a> &nbsp; <a href="/ask/do?op=show">Show on the board</a></p>')
-    if not GEMINI_KEY:
-        out.append('<div class=note>Add <b>GEMINI_API_KEY = "your key"</b> to settings.toml on the board, '
-                   'then restart it. The key is never shown on these pages.</div>')
-    out.append('<form action="/ask/go"><textarea name=q rows=3 maxlength=300 placeholder="Ask anything - '
-               'the answer stays on the board until you ask again" autofocus></textarea>'
-               '<p><button>Ask</button> <small>Answers are kept short to fit the screen. '
-               'Takes a few seconds.</small></p></form>')
+    out, busy = _ai_notes("ask")
+    if msg:
+        out.insert(0, '<div class=note>%s</div>' % msg)
+    out.append('<p><a href="/">&larr; Back</a> &nbsp; <a href="/ask/do?op=show">Show on the board</a> &nbsp; '
+               '<a href="/advisor">Stock advisor</a></p>')
+    if not busy:
+        out.append('<form action="/ask/go"><textarea name=q rows=3 maxlength=300 placeholder="Ask anything - '
+                   'the answer stays on the board until you ask again" autofocus></textarea>'
+                   '<p><button>Ask</button> <small>Answers are kept short to fit the screen. '
+                   'Takes a few seconds (longer when it searches the web).</small></p></form>')
+    out.append(_ai_cost("ask"))
     if ask_screen.a:
         out.append('<h3>On the board now</h3><div class=q>&gt; %s</div><div class=a>%s</div>'
                    '<p><small>%s &middot; %s &middot; <a href="/ask/do?op=clear">clear</a></small></p>'
-                   % (esc(ask_screen.q), esc(ask_screen.a), esc(ask_screen.when), esc(gemini_model())))
-    page = SET_PAGE.replace("Dashboard settings</title>", "Ask AI</title>").replace(
-        "<h2>Dashboard settings</h2>", "<h2>Ask AI</h2>").replace("</style>", ASK_CSS + "</style>")
-    return page % "".join(out)
+                   % (esc(ask_screen.q), esc(ask_screen.a), esc(ask_screen.when), esc(claude_model())))
+    return _ai_page("Ask AI", "".join(out), busy)
 
 
 @server.route("/ask")
@@ -7141,50 +8067,11 @@ def ask_page(request: Request):
 
 @server.route("/ask/go")
 def ask_go(request: Request):
-    global force_show
     q = request.query_params.get("q", safe=False)
     q = " ".join(unquote(q).split())[:300] if q else ""
-    if not q:
-        return _page(request, ask_html())
-    if not GEMINI_KEY:
-        return _page(request, ask_html("No Gemini key on the board yet."))
-    a = None
-    t_ask = time.monotonic()
-    try:
-        for attempt in (1, 2):
-            dog()
-            free_sockets()          # the secure connection to Google needs the memory that
-            gc.collect()            # connections kept open to other sites are holding
-            try:
-                a = ask_gemini(q)
-                break
-            except OSError as e:    # e.g. MBEDTLS_ERR_X509_FATAL_ERROR: try once more, clean
-                if attempt == 2:
-                    raise
-                log_err("ask: %r, free %d - retrying" % (e, getattr(gc, "mem_free", lambda: 0)()))
-    except Exception as e:  # noqa: BLE001
-        # "Repeated socket failures" hides the real reason: log what was underneath, and how long it took
-        log_err("ask failed after %d s: %r <- %r" % (time.monotonic() - t_ask, e,
-                                                     getattr(e, "__cause__", None) or getattr(e, "__context__", None)))
-        free_sockets()
-        hint = ""
-        if "X509" in str(e):
-            hint = ("<br>The board couldn't verify Google's certificate. Upload <b>google_roots.pem</b> next to "
-                    "code.py and restart the board." if ask_session is requests else
-                    "<br>Google's certificate didn't match google_roots.pem - that file needs updating.")
-        return _page(request, ask_html("That didn't work: %s%s<br>The board still shows the last answer."
-                                       % (esc(str(e)), hint)))
-    try:
-        ask_screen.set(q, a)
-    except Exception as e:  # noqa: BLE001 - shown anyway, just not kept over a restart
-        log_err("saving the answer failed: %r" % (e,))
-    if _screen_on("ask", "weather"):
-        try:
-            save_cfg()
-        except Exception:  # noqa: BLE001
-            pass
-    force_show = "ask"
-    return _page(request, ask_html())
+    if q and not _ai_queue("ask", q) and CLAUDE_KEY:
+        return _page(request, ask_html("Claude is still busy with the last request - try again in a moment."))
+    return _page(request, '<!doctype html><meta http-equiv="refresh" content="0;url=/ask">')
 
 
 @server.route("/ask/do")
@@ -7197,6 +8084,61 @@ def ask_do(request: Request):
     elif op == "clear":
         ask_screen.set("", "")
     return _page(request, '<!doctype html><meta http-equiv="refresh" content="0;url=/ask">')
+
+
+def advisor_html(msg=""):
+    out, busy = _ai_notes("adv")
+    if msg:
+        out.insert(0, '<div class=note>%s</div>' % msg)
+    out.append('<p><a href="/">&larr; Back</a> &nbsp; <a href="/advisor/do?op=show">Show on the board</a> &nbsp; '
+               '<a href="/ask">Ask AI</a></p>')
+    if not busy:
+        out.append('<form action="/advisor/go"><textarea name=q rows=4 maxlength=400 autofocus placeholder="'
+                   'One or more stocks, target price optional. For example:&#10;TATAMOTORS 850&#10;JKCEMENT&#10;'
+                   'COROMANDEL target 2100 in 6 months, bought at 1650"></textarea>'
+                   '<label><input type=checkbox name=news value=on> Also check the latest results and news '
+                   '(1 web search per stock: slower, about 3x the cost)</label>'
+                   '<p><button>Research</button> <small>The board fetches live prices from Yahoo Finance and Claude '
+                   'judges each stock: RECOMMEND or REJECT. Up to 8 stocks.</small></p></form>')
+    out.append(_ai_cost("adv"))
+    if adv_screen.items:
+        out.append('<h3>On the board now</h3><p><small>%s &middot; %s &middot; %s</small></p>'
+                   % (esc(adv_screen.q), esc(adv_screen.when), esc(claude_model())))
+        for sym, v, price_, target, up, conf, why in adv_screen.items:
+            out.append('<div class=v><b>%s</b><span class="tag %s">%s</span><span>&#8377;%s &rarr; &#8377;%s '
+                       '(%s%%)<br><small>%s confidence &middot; %s</small></span></div>' % (
+                           esc(sym), esc(v), esc(v), esc(price_), esc(target), esc(up), esc(conf), esc(why)))
+    if adv_report:
+        out.append('<h3>Claude\'s notes</h3><div class=rep>%s</div>' % esc(adv_report))
+    elif adv_screen.items:
+        out.append('<p><small>The full research text isn\'t kept over a restart - only the verdicts.</small></p>')
+    out.append('<p><small>Research to inform your own decision, not personalised financial advice. '
+               'Prices move; check before acting.</small></p>')
+    return _ai_page("Stock advisor", "".join(out), busy)
+
+
+@server.route("/advisor")
+def advisor_page(request: Request):
+    return _page(request, advisor_html())
+
+
+@server.route("/advisor/go")
+def advisor_go(request: Request):
+    q = request.query_params.get("q", safe=False)
+    q = "; ".join(" ".join(x.split()) for x in unquote(q).replace("\r", "").split("\n") if x.strip())[:400] if q else ""
+    news = bool(request.query_params.get("news", safe=False))
+    if q and not _ai_queue("adv", q, news) and CLAUDE_KEY:
+        return _page(request, advisor_html("Claude is still busy with the last request - try again in a moment."))
+    return _page(request, '<!doctype html><meta http-equiv="refresh" content="0;url=/advisor">')
+
+
+@server.route("/advisor/do")
+def advisor_do(request: Request):
+    global force_show
+    if request.query_params.get("op", safe=False) == "show" and adv_screen.items:
+        _screen_on("advisor", "ask")
+        force_show = "advisor"
+    return _page(request, '<!doctype html><meta http-equiv="refresh" content="0;url=/advisor">')
 
 
 # ------------------------------------------------------------- My stocks page
@@ -7483,6 +8425,108 @@ def stocks_ntfy(request: Request):
     return _page(request, _stocks_back("topic"))
 
 
+@server.route("/teji")
+def teji_page(request: Request):
+    """Teji Mandi mail watcher: setup, status, recent alerts and tests."""
+    global teji_next, force_show
+    q = request.query_params
+    act = q.get("do", safe=False)
+    msg = ""
+    if act == "save":
+        old = (_aio_user(), _aio_key())
+        CFG["AIO_USER"] = unquote(q.get("user", safe=False) or "").strip()
+        k = unquote(q.get("key", safe=False) or "").strip()
+        if k and k != "(saved)":
+            CFG["AIO_KEY"] = k
+        CFG["TEJI_NTFY"] = "on" if q.get("ntfy", safe=False) else "off"
+        if (_aio_user(), _aio_key()) != old:
+            CFG.pop("TEJI_SEEN", None)          # a different account: start fresh
+        try:
+            save_cfg()
+            msg = "Saved. Checking now..."
+        except Exception as e:  # noqa: BLE001
+            msg = "Couldn't save: %r" % (e,)
+        teji_next = 0.0
+    elif act == "check":
+        ok = safe(teji_check, "teji")
+        msg = "Checked." if ok else "The check failed - see the status below."
+    elif act in ("buy", "sell"):
+        teji_ring([{"k": act, "s": "Test %s alert" % act}])
+        msg = "Played the %s alert (the buzzer stays quiet at night, when you're away or when muted in Settings)." % act
+    elif act == "recheck":                  # ask Claude again about today's calls (e.g. after a prompt change)
+        if not CLAUDE_KEY:
+            msg = "Add ANTHROPIC_API_KEY first."
+        elif teji_queue or ai_busy:
+            msg = "Claude is still busy - try again when the queue is empty."
+        else:
+            for x in teji_screen.items:
+                teji_queue.append({"sym": x[0], "name": "", "t": x[7], "up": x[4], "at": ""})
+            msg = "Checking %d calls again." % len(teji_queue)
+    elif act == "show":
+        force_show = "teji"
+        msg = "Showing it on the board."
+    out = []
+    if msg:
+        out.append('<div class=note>%s</div>' % esc(msg))
+    if teji_ai_err:
+        out.append('<div class=note>Checking the calls failed at %s. The board tries again in 10 minutes.</div>'
+                   % esc(teji_ai_err))
+    if not CLAUDE_KEY:
+        out.append('<div class=note>Add <b>ANTHROPIC_API_KEY</b> to settings.toml to have Claude check the calls; '
+                   'until then the board only rings.</div>')
+    busy = ai_busy == "teji" or bool(teji_queue)
+    out.append('<p>A Google Apps Script reads your <b>Teji Mandi Stocks Recommendation</b> mails every 5 minutes, '
+               'picks out today\'s long, mid and short term calls it hasn\'t sent before, and adds them to your '
+               'Adafruit IO feed. The board reads the feed every minute, rings, fetches Yahoo prices and has Claude '
+               'judge each call (RECOMMEND or REJECT), with one web search per stock for the latest results and news. The verdicts stay on the TEJI CALLS screen for the day.</p>'
+               '<p><b>Feed:</b> %s</p>' % esc(teji_status))
+    if teji_queue:
+        out.append('<p><b>Waiting for Claude:</b> %s%s</p>' % (esc(", ".join(c["sym"] for c in teji_queue)),
+                   " (working on it - this page refreshes)" if ai_busy == "teji" else ""))
+    out.append(_ai_cost("teji"))
+    if teji_screen.items:
+        out.append('<h3>%s calls</h3><p><small>Updated %s &middot; %s</small></p>' % (
+            "Today's" if teji_screen.day == _today() else "Last day's", esc(teji_screen.when), esc(claude_model())))
+        for sym, v, price_, target, up, conf, why, terms in teji_screen.items:
+            out.append('<div class=v><b>%s</b><span class="tag %s">%s</span><span>&#8377;%s &rarr; &#8377;%s '
+                       '(%s%%)<br><small>%s &middot; %s confidence &middot; %s</small></span></div>' % (
+                           esc(sym), esc(v), esc(v), esc(price_), esc(target), esc(up),
+                           esc(" + ".join(TEJI_TERMS[t][0] for t in terms if t in TEJI_TERMS) or "-"),
+                           esc(conf), esc(why)))
+        if teji_report:
+            out.append('<h3>Claude\'s notes (last batch)</h3><div class=rep>%s</div>' % esc(teji_report))
+        out.append('<p><small>Research to inform your own decision, not personalised financial advice. '
+                   'Prices move; check before acting.</small></p>')
+    if teji_last_new:
+        out.append('<p><b>Last alert:</b> %s</p>' % esc("; ".join(
+            "%s %s %s" % (w, k.upper(), s) for w, k, s in teji_last_new)))
+    if teji_items:
+        out.append('<h3>Latest in the feed</h3>' + "".join(
+            '<div class=row><span class="pill %s">%s</span><span class=name>%s</span></div>' % (
+                "on" if i["k"] != "sell" else "off", esc(i["k"].upper()), esc(i["s"]))
+            for i in teji_items))
+    out.append('<p><a href="/teji?do=check">Check now</a> &nbsp; <a href="/teji?do=show">Show on the board</a> &nbsp; '
+               '<a href="/teji?do=recheck">Re-check these calls</a> &nbsp; '
+               '<a href="/teji?do=buy">Test buy alert</a> &nbsp; '
+               '<a href="/teji?do=sell">Test sell alert</a> &nbsp; <a href="/settings#sound">Sound settings</a></p>')
+    out.append('<form action="/teji"><input type=hidden name=do value=save><h3>Setup</h3>'
+               '<label>Adafruit IO username <input type=text name=user value="%s"></label>'
+               '<label>Adafruit IO key <input type=text name=key value="%s" placeholder="aio_..."></label>'
+               '<label><input type=checkbox name=ntfy value=on%s>Also send it to my phone '
+               '(ntfy topic from the <a href="/stocks">My stocks</a> page)</label><button>Save</button></form>'
+               % (esc(_aio_user()), "(saved)" if _aio_key() else "",
+                  " checked" if (cfg("TEJI_NTFY") or "off") == "on" else ""))
+    out.append('<h3>One-time setup</h3><ol>'
+               '<li>Make a free account at io.adafruit.com; the key icon shows your username and key.</li>'
+               '<li>In script.google.com (signed in to the Gmail that gets the recommendation mails), paste '
+               'teji_mandi_watch.gs into Code.gs, fill in AIO_USER and AIO_KEY, Save.</li>'
+               '<li>Choose <b>setup</b>, press Run and allow the permissions. It now checks every 5 minutes.</li>'
+               '<li>Enter the same username and key above and Save. Then run <b>sendTest</b> in the script: the '
+               'board should play the buy alert within a minute.</li></ol>'
+               '<p><a href="/">Back</a></p>')
+    return _page(request, _ai_page("Teji Mandi calls", "".join(out), busy))
+
+
 @server.route("/kite")
 def kite_redirect(request: Request):
     q = request.query_params
@@ -7671,10 +8715,13 @@ SOUNDS = {
     "chime": ((1319, 160), (0, 40), (988, 260)),
     "break": ((880, 120), (0, 60), (1175, 120), (0, 60), (1568, 240)),
     "profit": ((2637, 70), (0, 30), (2637, 70), (0, 30), (3136, 90), (0, 60), (2093, 90), (2637, 260)),
+    "buy": ((784, 110), (988, 110), (1175, 110), (1568, 260), (0, 120), (1568, 110), (2093, 380)),
+    "sell": ((2093, 150), (0, 40), (1568, 150), (0, 40), (1175, 150), (0, 40), (784, 420)),
     "test": ((2000, 150),),
 }
 SOUND_LABELS = (("target", "Target hit"), ("sl", "Stop-loss hit"), ("wicket", "Wicket siren"),
-                ("chime", "Kite login expired"), ("break", "Break reminder"), ("profit", "Profit bell"))
+                ("chime", "Kite login expired"), ("break", "Break reminder"), ("profit", "Profit bell"),
+                ("buy", "Teji Mandi buy"), ("sell", "Teji Mandi sell"))
 
 
 def buzz_on(key):
@@ -8439,8 +9486,8 @@ LED_MODES = (("pnl", "Today's P&L glow"), ("clock", "Minutes clock"), ("presence
              ("solid", "Solid colour"), ("off", "Off (only events)"))
 LED_EVENTS = (("WICKET", "Wicket: red flash"), ("PROFIT", "Profit bell: green spin"),
               ("ALERTS", "Stop-loss / target hit"), ("BREAK", "Break reminder: blue breathing"),
-              ("HELLO", "Welcome back when you sit down"))
-LED_FX_SECS = {"wicket": 3.0, "profit": 3.0, "sl": 3.0, "target": 3.0, "break": 8.0, "hello": 2.0,
+              ("HELLO", "Welcome back when you sit down"), ("TEJI", "Teji Mandi buy / sell mail"))
+LED_FX_SECS = {"wicket": 3.0, "profit": 3.0, "sl": 3.0, "target": 3.0, "break": 8.0, "hello": 2.0, "teji_buy": 15.0, "teji_sell": 15.0,
                "rainbow": 6.0, "party": 5.0, "police": 5.0, "heartbeat": 5.0, "sparkle": 5.0,
                "nightlight": 10.0, "tap_single": 0.35, "tap_double": 0.7, "tap_long": 1.0,
                "rot_on": 1.2, "rot_off": 1.2}
@@ -8562,7 +9609,7 @@ def leds_show(cols):
 def led_event(name):
     """Play a short effect, if that kind of event is switched on (or always, for tests)."""
     global led_fx
-    key = {"sl": "ALERTS", "target": "ALERTS"}.get(name, name.upper())
+    key = {"sl": "ALERTS", "target": "ALERTS", "teji_buy": "TEJI", "teji_sell": "TEJI"}.get(name, name.upper())
     if name != "rainbow" and (cfg("LED_" + key) or "on") == "off":
         return
     if night_now and (cfg("LED_NIGHT") or "off") != "on":
@@ -8625,6 +9672,11 @@ def led_frame(now):
             return [_scale((255, 0, 40), lvl)] * n
         elif name == "sparkle":
             return _twinkle(0.25, (255, 255, 255))
+        elif name in ("teji_buy", "teji_sell"):          # Teji Mandi: green (buy) / red (sell) chase + pulse
+            col = (0, 255, 70) if name == "teji_buy" else (255, 25, 0)
+            if int(t / 1.5) % 2 == 0:
+                return _spin(t, col, name == "teji_sell", tail=7)
+            return [_scale(col, 0.2 + 0.8 * (0.5 - 0.5 * math.cos(t * 6.3)))] * n
         elif name == "tap_single":                      # one white blink
             return [(255, 255, 255)] * n if t < 0.2 else [(0, 0, 0)] * n
         elif name == "tap_double":                      # two white blinks
@@ -8842,11 +9894,21 @@ while True:
             last_news = now_m
             safe(get_news, "news")
 
+        # Teji Mandi mails (the Apps Script checks Gmail every 5 min, adds them to Adafruit IO): every minute
+        if now_m > teji_next:
+            teji_next = now_m + TEJI_EVERY
+            if teji_on():
+                safe(teji_check, "teji")
+
         # the extra screens refresh their own data (stats, trivia, pings...)
         for _s in EXTRA_LIST:
             _s.tick(now_m)
 
         # handle a few queued connections per pass (browsers open several at once)
+        if ai_job is not None and net_state == "ok":
+            ai_run()                         # Ask AI / Stock advisor: blocks while Claude answers
+        elif teji_queue and net_state == "ok" and time.monotonic() >= teji_retry_at:
+            teji_run()                       # today's Teji Mandi calls, a few per pass
         for _ in range(4):
             try:
                 if server.poll() == "no_request":

@@ -84,3 +84,10 @@ FMP_API_KEY = ""
 # NIGHT_HOURS = "23-7"        # "" turns night mode off
 # DAY_BRIGHTNESS = "0.6"
 # NIGHT_BRIGHTNESS = "0.05"
+
+# Claude (Ask AI and the Stock advisor pages). Also upload anthropic_roots.pem next to code.py.
+# ANTHROPIC_API_KEY = "sk-ant-..."
+# CLAUDE_MODEL = "claude-sonnet-5-5"
+# Teji Mandi calls relayed through Adafruit IO (the same username / key as in the Apps Script; also settable at /teji)
+# AIO_USER = "..."
+# AIO_KEY = "aio_..."

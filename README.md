@@ -60,3 +60,7 @@ Modes: `digits`, `money` (digits plus ₹ and signs), `all` (printable ASCII plu
 ## room-sensors
 
 Second board (ESP32, Arduino): DHT22, LDR and touch pad, feeding the dashboard over Wi-Fi. See [room-sensors/README.md](room-sensors/README.md).
+
+## teji-mandi
+
+Google Apps Script that watches the "Teji Mandi Stocks Recommendation" mails in Gmail every 5 minutes and relays today's new calls to a private Adafruit IO feed, which the dashboard reads (`/teji` page). Set `SENDER`, `AIO_USER` and `AIO_KEY` at the top before running `setup`. See the comment at the top of [teji_mandi_watch.gs](teji-mandi/teji_mandi_watch.gs).
