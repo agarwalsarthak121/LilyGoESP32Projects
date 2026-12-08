@@ -7,6 +7,11 @@
  * feed. The board reads that feed every minute, rings, and has Claude check each call.
  * The same mail can come several times a day with overlapping stocks: each stock goes to the
  * board once a day.
+ *
+ * Portfolio rebalance (critical): any mail with "Teji Mandi" and "Rebalance" in its subject, e.g.
+ * "Teji Mandi Flagship Portfolio Rebalance Available - Execute Now", goes to the board as
+ * "rebal|<subject>". The board sounds an alarm (also at night), strobes the LED ring, shows a red
+ * screen and pushes an urgent notification to your phone. Each mail is sent once.
  * (Why the relay: the board's TLS library rejects Google's certificate.)
  *
  * Setup (one time, about 5 minutes):
@@ -19,6 +24,7 @@
  *  4. On the board open http://<board-ip>:8080/teji, enter the same username and key, Save.
  *  5. Pick "sendTest" and press Run: the board should play the buy alert within a minute.
  *
+ * To test the rebalance alarm: pick "sendRebalTest" and press Run.
  * To see what the script finds without sending anything: pick "testMe" and press Run.
  * To stop it: pick "stop" and press Run.
  */
@@ -28,6 +34,8 @@ const FEED = 'teji';
 const SENDER = 'your-gmail@example.com';      // the address the recommendation mails come from
 const SUBJECT = 'Teji Mandi Stocks Recommendation';
 const QUERY = 'from:' + SENDER + ' subject:"' + SUBJECT + '" newer_than:2d';
+const REBAL_QUERY = 'subject:"Teji Mandi" subject:rebalance newer_than:1d';
+const REBAL_MAX_AGE_H = 12;                        // older rebalance mails don't ring
 const TZ = 'Asia/Kolkata';                         // the call dates in the mails are Indian time
 
 /** Runs every 5 minutes: send today's calls not sent yet. */
@@ -35,6 +43,7 @@ function checkMail() {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(30000)) return;                // a run is still going
   try {
+    checkRebalance_();                             // the critical one first
     const props = PropertiesService.getScriptProperties();
     const today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
     let sent = JSON.parse(props.getProperty('sent') || '{}');     // {day, syms: [...]}
@@ -58,6 +67,34 @@ function checkMail() {
   } finally {
     lock.releaseLock();
   }
+}
+
+/** Rebalance mails not sent yet: one "rebal|<subject>" feed entry each. */
+function checkRebalance_() {
+  const props = PropertiesService.getScriptProperties();
+  const done = JSON.parse(props.getProperty('rebalMsgs') || '[]');
+  rebalMails_().forEach(function (m) {
+    if (done.indexOf(m.getId()) >= 0) return;
+    if (Date.now() - m.getDate().getTime() < REBAL_MAX_AGE_H * 3600 * 1000) {
+      publish_('rebal|' + clean_(m.getSubject()).slice(0, 180));   // throws on failure: retried in 5 minutes
+      Logger.log('Sent rebalance alert: ' + m.getSubject());
+    }
+    done.unshift(m.getId());
+    props.setProperty('rebalMsgs', JSON.stringify(done.slice(0, 40)));
+  });
+}
+
+/** Mails from the last day whose subject has both "Teji Mandi" and "Rebalance", oldest first. */
+function rebalMails_() {
+  const out = [];
+  GmailApp.search(REBAL_QUERY, 0, 10).forEach(function (thread) {
+    thread.getMessages().forEach(function (m) {
+      const sub = (m.getSubject() || '').toLowerCase();
+      if (sub.indexOf('teji mandi') >= 0 && sub.indexOf('rebalance') >= 0) out.push(m);
+    });
+  });
+  out.sort(function (a, b) { return a.getDate() - b.getDate(); });
+  return out;
 }
 
 /** Run once: create the feed and start the 5-minute check. */
@@ -84,8 +121,19 @@ function sendTest() {
   Logger.log('Sent. The board should ring within a minute.');
 }
 
+/** Run to test the critical rebalance alert (alarm, LED strobe, red screen, phone push). */
+function sendRebalTest() {
+  publish_('rebal|TEST - Teji Mandi Flagship Portfolio Rebalance Available - Execute Now');
+  Logger.log('Sent. The board should sound the rebalance alarm within a minute.');
+}
+
 /** Run to see what the script finds in Gmail (sends nothing). */
 function testMe() {
+  const rdone = JSON.parse(PropertiesService.getScriptProperties().getProperty('rebalMsgs') || '[]');
+  rebalMails_().forEach(function (m) {
+    Logger.log('REBALANCE ' + (rdone.indexOf(m.getId()) >= 0 ? '(sent) ' : '(not sent yet) ') +
+               m.getDate() + ' ' + m.getSubject());
+  });
   const sent = JSON.parse(PropertiesService.getScriptProperties().getProperty('sent') || '{}');
   Logger.log('Already sent today (' + (sent.day || '-') + '): ' + (sent.syms || []).join(', '));
   todaysMails_().forEach(function (m) {

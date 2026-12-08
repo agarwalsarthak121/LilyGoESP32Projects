@@ -2996,6 +2996,7 @@ def profit_notify():
 # Set it up at http://<board>:8080/teji.
 # CFG: AIO_USER / AIO_KEY (Adafruit IO), TEJI_SEEN (feed entries already rung for),
 # TEJI_NTFY ("on" = the board also pushes it to your phone through your ntfy topic).
+# A "Portfolio Rebalance" mail is a critical alert: see RebalScreen below.
 TEJI_EVERY = 60
 teji_next = 30.0             # first check shortly after start
 teji_status = "not checked yet"
@@ -3049,6 +3050,8 @@ def _teji_check():
             items.append({"id": str(x["id"]), "k": "calls", "calls": calls,
                           "s": "%d new call%s: %s" % (len(calls), "" if len(calls) == 1 else "s",
                                                       ", ".join(c["sym"] for c in calls))[:200]})
+        elif k == "rebal":          # a portfolio rebalance mail: "rebal|<mail subject>"
+            items.append({"id": str(x["id"]), "k": "rebal", "s": txt[:200] or "Portfolio rebalance"})
         else:
             items.append({"id": str(x["id"]), "k": "sell" if k == "sell" else "buy", "s": txt[:200] or k})
     teji_items = items
@@ -3073,6 +3076,14 @@ def _teji_check():
 def teji_ring(new):
     """Buzzer and LED ring for new mails."""
     global teji_last_new
+    reb = [i for i in new if i.get("k") == "rebal"]
+    if reb:                         # critical: the rebalance screen rings, flashes and pushes it
+        teji_last_new = [(_hhmm(), "rebalance", reb[-1].get("s") or "")]
+        log_err("Teji Mandi REBALANCE: " + (reb[-1].get("s") or ""))
+        rebal_screen.start(reb[-1].get("s") or "")
+        new = [i for i in new if i.get("k") != "rebal"]
+        if not new:
+            return
     sell = any(i.get("k") == "sell" for i in new)
     if all(i.get("k") == "calls" and not i.get("calls") for i in new):
         return                      # (an empty calls message: nothing to ring for)
@@ -3984,6 +3995,128 @@ teji_screen = TejiScreen()
 EXTRA["teji"] = teji_screen
 
 
+# ---- Teji Mandi portfolio rebalance: a critical alert. When a mail with "Teji Mandi" and "Rebalance" in
+# its subject arrives, the Apps Script adds "rebal|<subject>" to the feed. The board then sounds an alarm
+# (also at night and when you're away), strobes the LED ring red and white, wakes the screen and shows a
+# flashing red REBALANCE screen, and pushes an urgent ntfy notification to your phone (whenever an ntfy
+# topic is set). The alarm repeats every 2 minutes, 5 times in all, and the red screen stays until you
+# press a board button or tap the touch pad, or press "Stop the alarm" on http://<board>:8080/teji.
+# CFG: BUZZ_REBAL / LED_REBAL (on unless "off").
+REBAL_RINGS = 5
+REBAL_GAP = 120
+REBAL_HOLD = 6 * 3600       # the red screen gives up after 6 hours without a press
+
+
+def rebal_name(s):
+    """'Teji Mandi Flagship Portfolio Rebalance Available - Execute Now' -> 'Flagship Portfolio'."""
+    low = s.lower()
+    a, b = low.find("teji mandi"), low.find("rebalanc")
+    n = s[a + 10:b].strip(" -:|,") if 0 <= a < b else ""
+    return n or "Portfolio"
+
+
+class RebalScreen(Screen):
+    def __init__(self):
+        global root
+        Screen.__init__(self)
+        root = self.grp
+        self.bg = displayio.Palette(1)
+        self.bg[0] = 0xB00020
+        root.append(vectorio.Rectangle(pixel_shader=self.bg, width=320, height=170, x=0, y=0))
+        text(F_TITLE, "TEJI MANDI", 8, 4, WHITE)
+        self.clock = text(F_TITLE, "--:--", 314, 4, WHITE, right=True)
+        self.name = text(F_MED, "", 160, 42, 0xFFE0E0, center=True)
+        text(F_NEWS, "REBALANCE", 160, 72, WHITE, center=True)
+        text(F_MED, "Execute now", 160, 102, 0xFFF176, center=True)
+        self.foot = text(F_SMALL, "", 160, 130, WHITE, center=True)
+        self.foot2 = text(F_SMALL, "Press a button or tap the pad to stop", 160, 148, 0xFFD0D0, center=True)
+        self.alert = None            # while active: s, hhmm, at, rings, next, push, tries, push_at, test
+        self.last = None             # the last alert: (time, subject, how it ended, phone push)
+
+    @property
+    def dwell(self):                 # stays on screen while the alert is active
+        return 10 ** 9 if self.alert is not None else None
+
+    def skip(self):
+        return self.alert is None
+
+    def start(self, subject, test=False):
+        now = time.monotonic()
+        self.alert = {"s": subject or "Teji Mandi portfolio rebalance", "hhmm": _hhmm(), "at": now,
+                      "rings": 0, "next": now, "push": "", "tries": 0, "push_at": now, "test": test}
+        self.name.text = _screen_text(rebal_name(subject or ""))[:30]
+        self.foot.text = "%sMail at %s" % ("TEST  -  " if test else "", self.alert["hhmm"])
+
+    def stop(self, how):
+        global force_show, led_fx
+        a = self.alert
+        if a is None:
+            return
+        self.alert = None
+        self.last = (a["hhmm"], a["s"], how, a["push"] or "not sent")
+        log_err("Teji rebalance alert ended: %s" % how)
+        if led_fx is not None and led_fx[0] == "teji_rebal":
+            led_fx = None
+        if showing == "rebal":
+            force_show = ORDER[screen % len(ORDER)]
+
+    def ring(self):
+        global force_show, led_fx
+        a = self.alert
+        pres_wake(time.monotonic())
+        force_show = "rebal"
+        if (cfg("LED_REBAL") or "on") != "off":
+            led_fx = ("teji_rebal", time.monotonic())    # also at night: this one matters
+        if buzz_on("BUZZER") and buzz_on("BUZZ_REBAL"):
+            beep("rebal", force=True)                     # also at night and when you're away
+        self.foot.text = "%sMail at %s  -  alarm %d of %d" % (
+            "TEST  -  " if a["test"] else "", a["hhmm"], a["rings"], REBAL_RINGS)
+
+    def push(self):
+        a = self.alert
+        a["tries"] += 1
+        a["push_at"] = time.monotonic() + 60
+        try:
+            ntfy_send(("TEST: " if a["test"] else "") + "Teji Mandi: REBALANCE - execute now",
+                      "%s (mail at %s)" % (a["s"], a["hhmm"]), "rotating_light", "urgent")
+            a["push"] = "sent at %s" % _hhmm()
+        except Exception as e:  # noqa: BLE001 - tried again in a minute
+            a["push"] = "failed: %s" % repr(e)[:60]
+            log_err("rebalance ntfy failed: %r" % (e,))
+            free_sockets()
+
+    def tick(self, now):
+        a = self.alert
+        if a is None:
+            return
+        if now - a["at"] > REBAL_HOLD:
+            self.stop("nobody pressed anything for 6 hours")
+            return
+        self.bg[0] = 0xB00020 if int(now * 2) % 2 == 0 else 0x4A000D     # flashing red
+        if a["rings"] < REBAL_RINGS and now >= a["next"]:
+            a["rings"] += 1
+            a["next"] = now + REBAL_GAP
+            self.ring()
+        if (cfg("NTFY_TOPIC") or "").strip() and not a["push"].startswith("sent") and a["tries"] < 6 \
+                and now >= a["push_at"] and net_state == "ok":
+            self.push()
+
+    def status(self):
+        """One line for the /teji page."""
+        a = self.alert
+        if a is not None:
+            return "ACTIVE since %s (%s): alarm %d of %d; phone: %s" % (
+                a["hhmm"], a["s"], a["rings"], REBAL_RINGS,
+                a["push"] or ("waiting" if (cfg("NTFY_TOPIC") or "").strip() else "no ntfy topic set"))
+        if self.last:
+            return "%s (%s): stopped by %s; phone: %s" % self.last
+        return ""
+
+
+rebal_screen = RebalScreen()
+EXTRA["rebal"] = rebal_screen
+
+
 def teji_take_calls(new):
     """Calls from new feed entries -> the queue, skipping stocks already checked today or waiting."""
     if not CLAUDE_KEY:
@@ -4852,6 +4985,10 @@ def room_gesture(g, seq, how):
         return                                   # already handled
     room_gseq = seq
     room_glast = (g, time.monotonic(), how)
+    if rebal_screen.alert is not None:          # any touch stops the rebalance alarm (and does nothing else)
+        rebal_screen.stop("the touch pad")
+        led_fx = ("tap_long", time.monotonic())
+        return
     room_gcount[g] = room_gcount.get(g, 0) + 1
     log_err("room touch: %s (%s)" % (ROOM_GESTURES.get(g, g), how))
     fx = "tap_" + g
@@ -6753,7 +6890,7 @@ def stat_debug(request: Request):
 # ------------------------------------------------------------- settings page
 SCREEN_LABELS = {"weather": "Weather", "portfolio": "Portfolio", "heatmap": "Holdings heatmap",
                  "markets": "Markets", "cricket": "Cricket", "stat": "Stat of the day",
-                 "news": "News", "trivia": "Trivia", "net": "Internet", "pet": "Pet", "todo": "To-do", "stocks": "My stocks", "ask": "Ask AI", "advisor": "Stock advisor", "teji": "Teji calls",
+                 "news": "News", "trivia": "Trivia", "net": "Internet", "pet": "Pet", "todo": "To-do", "stocks": "My stocks", "ask": "Ask AI", "advisor": "Stock advisor", "teji": "Teji calls", "rebal": "Teji rebalance alert",
                  "clock": "Big clock", "matrix": "Matrix rain", "fire": "Fire", "stars": "Starfield",
                  "plasma": "Aurora", "fireworks": "Fireworks", "mystify": "Mystify", "pipes": "Pipes",
                  "life": "Game of Life", "bounce": "Bouncing clock"}
@@ -6901,6 +7038,8 @@ def settings_html(msg=""):
                '...and send a notification (ntfy topic from the My stocks page)</label>'
                '<label><input type=checkbox name=BUZZ_TEJI value=on%s>New Teji Mandi buy / sell mail '
                '(<a href="/teji">set up</a>)</label>'
+               '<label><input type=checkbox name=BUZZ_REBAL value=on%s>Teji Mandi portfolio rebalance '
+               '<small>(critical: rings also at night and when you\'re away)</small></label>'
                '<label><input type=checkbox name=BUZZ_WICKET value=on%s>Wicket in a match you follow</label>'
                '<label><input type=checkbox name=BUZZ_KITE value=on%s>Kite login expired</label>'
                '<label><input type=checkbox name=BUZZ_NIGHT value=on%s>Also in night mode</label>'
@@ -6912,7 +7051,7 @@ def settings_html(msg=""):
                                      '<small>Couldn\'t set up GPIO %s for the buzzer (see /debug).</small>'
                                      % esc(str(cfg("BUZZER_PIN") or "1"))),
                   ck("BUZZER"), ck("BUZZ_SL"), ck("BUZZ_TGT"), ck("BUZZ_PROFIT"),
-                  esc(str(profit_line() or "")), ck("NTFY_PROFIT"), ck("BUZZ_TEJI"), ck("BUZZ_WICKET"), ck("BUZZ_KITE"),
+                  esc(str(profit_line() or "")), ck("NTFY_PROFIT"), ck("BUZZ_TEJI"), ck("BUZZ_REBAL"), ck("BUZZ_WICKET"), ck("BUZZ_KITE"),
                   ck("BUZZ_NIGHT", "off"), esc(str(cfg("BUZZER_PIN") or "1")),
                   " &nbsp; ".join('<a href="/settings/buzz?s=%s">%s</a>' % (k, n) for k, n in SOUND_LABELS)))
     out.append('<h3 id=presence>Presence sensor</h3>'
@@ -7045,7 +7184,7 @@ def settings_save(request: Request):
         CFG["STAT_CLASS"] = g("STAT_CLASS")
     pb = (g("PROFIT_BEEP") or "").strip().replace(",", "")
     CFG["PROFIT_BEEP"] = pb if pb.isdigit() and int(pb) > 0 else "off"
-    for k in ("BUZZER", "BUZZ_SL", "BUZZ_TGT", "BUZZ_PROFIT", "NTFY_PROFIT", "BUZZ_TEJI", "BUZZ_WICKET", "BUZZ_KITE", "BUZZ_NIGHT",
+    for k in ("BUZZER", "BUZZ_SL", "BUZZ_TGT", "BUZZ_PROFIT", "NTFY_PROFIT", "BUZZ_TEJI", "BUZZ_REBAL", "BUZZ_WICKET", "BUZZ_KITE", "BUZZ_NIGHT",
               "PRESENCE", "PRES_GREET", "BUZZ_BREAK", "BUZZ_AWAY"):
         CFG[k] = "on" if g(k) else "off"
     CFG["AWAY_MINUTES"] = str(_num(g("AWAY_MINUTES"), 0, 240, 5))
@@ -7382,7 +7521,7 @@ def leds_page(request: Request):
         ("rainbow", "Rainbow"), ("party", "Party"), ("police", "Police"), ("heartbeat", "Heartbeat"),
         ("sparkle", "Sparkle"), ("wicket", "Wicket"), ("profit", "Profit"), ("target", "Target"),
         ("sl", "Stop-loss"), ("break", "Break"), ("hello", "Welcome"),
-        ("teji_buy", "Teji buy"), ("teji_sell", "Teji sell")))
+        ("teji_buy", "Teji buy"), ("teji_sell", "Teji sell"), ("teji_rebal", "Teji rebalance")))
     def _bctl(key, label, pct, presets):
         return ("<p><b>%s</b></p><p style='font-size:22px'><a href='/leds/do?%s=down'>&minus;</a> &nbsp;<b>%d%%</b>"
                 "&nbsp; <a href='/leds/do?%s=up'>+</a></p><p>%s</p>") % (label, key, pct, key, " &nbsp; ".join(
@@ -8453,6 +8592,16 @@ def teji_page(request: Request):
     elif act in ("buy", "sell"):
         teji_ring([{"k": act, "s": "Test %s alert" % act}])
         msg = "Played the %s alert (the buzzer stays quiet at night, when you're away or when muted in Settings)." % act
+    elif act == "rebal":
+        rebal_screen.start("Teji Mandi Flagship Portfolio Rebalance Available - Execute Now", test=True)
+        msg = ("Started a test rebalance alert: alarm, LED strobe, red screen and a phone push. "
+               "Press a board button or tap the touch pad to stop it, or use Stop the alarm below.")
+    elif act == "ack":
+        if rebal_screen.alert is not None:
+            rebal_screen.stop("the web page")
+            msg = "Stopped the rebalance alarm."
+        else:
+            msg = "No rebalance alarm is going."
     elif act == "recheck":                  # ask Claude again about today's calls (e.g. after a prompt change)
         if not CLAUDE_KEY:
             msg = "Add ANTHROPIC_API_KEY first."
@@ -8497,18 +8646,28 @@ def teji_page(request: Request):
             out.append('<h3>Claude\'s notes (last batch)</h3><div class=rep>%s</div>' % esc(teji_report))
         out.append('<p><small>Research to inform your own decision, not personalised financial advice. '
                    'Prices move; check before acting.</small></p>')
+    if rebal_screen.status():
+        out.append('<div class=note><b>Portfolio rebalance alert:</b> %s%s</div>' % (
+            esc(rebal_screen.status()),
+            ' &nbsp; <a href="/teji?do=ack">Stop the alarm</a>' if rebal_screen.alert is not None else ""))
     if teji_last_new:
         out.append('<p><b>Last alert:</b> %s</p>' % esc("; ".join(
             "%s %s %s" % (w, k.upper(), s) for w, k, s in teji_last_new)))
     if teji_items:
         out.append('<h3>Latest in the feed</h3>' + "".join(
             '<div class=row><span class="pill %s">%s</span><span class=name>%s</span></div>' % (
-                "on" if i["k"] != "sell" else "off", esc(i["k"].upper()), esc(i["s"]))
+                "on" if i["k"] not in ("sell", "rebal") else "off",
+                "REBALANCE" if i["k"] == "rebal" else esc(i["k"].upper()), esc(i["s"]))
             for i in teji_items))
     out.append('<p><a href="/teji?do=check">Check now</a> &nbsp; <a href="/teji?do=show">Show on the board</a> &nbsp; '
                '<a href="/teji?do=recheck">Re-check these calls</a> &nbsp; '
                '<a href="/teji?do=buy">Test buy alert</a> &nbsp; '
-               '<a href="/teji?do=sell">Test sell alert</a> &nbsp; <a href="/settings#sound">Sound settings</a></p>')
+               '<a href="/teji?do=sell">Test sell alert</a> &nbsp; '
+               '<a href="/teji?do=rebal">Test rebalance alert</a> &nbsp; <a href="/settings#sound">Sound settings</a></p>'
+               '<p><small>A mail with <b>Teji Mandi</b> and <b>Rebalance</b> in its subject is a critical alert: an alarm '
+               'every 2 minutes (5 times, also at night and when you\'re away), a red and white LED strobe, a flashing '
+               'red screen and an urgent push to your phone (whenever an ntfy topic is set on the My stocks page). '
+               'A press on a board button or a tap on the touch pad stops it.</small></p>')
     out.append('<form action="/teji"><input type=hidden name=do value=save><h3>Setup</h3>'
                '<label>Adafruit IO username <input type=text name=user value="%s"></label>'
                '<label>Adafruit IO key <input type=text name=key value="%s" placeholder="aio_..."></label>'
@@ -8718,10 +8877,11 @@ SOUNDS = {
     "buy": ((784, 110), (988, 110), (1175, 110), (1568, 260), (0, 120), (1568, 110), (2093, 380)),
     "sell": ((2093, 150), (0, 40), (1568, 150), (0, 40), (1175, 150), (0, 40), (784, 420)),
     "test": ((2000, 150),),
+    "rebal": ((2400, 120), (1600, 120)) * 6,          # played three times: a fast two-tone alarm
 }
 SOUND_LABELS = (("target", "Target hit"), ("sl", "Stop-loss hit"), ("wicket", "Wicket siren"),
                 ("chime", "Kite login expired"), ("break", "Break reminder"), ("profit", "Profit bell"),
-                ("buy", "Teji Mandi buy"), ("sell", "Teji Mandi sell"))
+                ("buy", "Teji Mandi buy"), ("sell", "Teji Mandi sell"), ("rebal", "Teji rebalance alarm"))
 
 
 def buzz_on(key):
@@ -8757,6 +8917,15 @@ def beep(name, force=False):
                     buzzer.frequency = f
                     buzzer.duty_cycle = 32768
                     time.sleep(0.022)
+                dog()
+        elif name == "rebal":                    # critical alarm: three bursts of two tones
+            for _ in range(3):
+                for f, ms in SOUNDS["rebal"]:
+                    buzzer.frequency = f
+                    buzzer.duty_cycle = 32768
+                    time.sleep(ms / 1000)
+                buzzer.duty_cycle = BUZZ_IDLE
+                time.sleep(0.25)
                 dog()
         else:
             for f, ms in SOUNDS.get(name, SOUNDS["test"]):
@@ -9440,7 +9609,8 @@ def pres_tick(now):
         pres_last_here = now
     # sleep the screen once nobody has been there for AWAY_MINUTES (0 = never)
     idle = now - max(pres_last_here, pres_poke)
-    if pres_seen and away_secs() and not here and idle > away_secs() and not screen_asleep:
+    if pres_seen and away_secs() and not here and idle > away_secs() and not screen_asleep and \
+            rebal_screen.alert is None:          # (the rebalance alert keeps the screen on)
         screen_asleep = True
         set_brightness(want_bright)
     # stretch break: every BREAK_MINUTES of one sitting (a few minutes away ends the sitting)
@@ -9486,8 +9656,9 @@ LED_MODES = (("pnl", "Today's P&L glow"), ("clock", "Minutes clock"), ("presence
              ("solid", "Solid colour"), ("off", "Off (only events)"))
 LED_EVENTS = (("WICKET", "Wicket: red flash"), ("PROFIT", "Profit bell: green spin"),
               ("ALERTS", "Stop-loss / target hit"), ("BREAK", "Break reminder: blue breathing"),
-              ("HELLO", "Welcome back when you sit down"), ("TEJI", "Teji Mandi buy / sell mail"))
-LED_FX_SECS = {"wicket": 3.0, "profit": 3.0, "sl": 3.0, "target": 3.0, "break": 8.0, "hello": 2.0, "teji_buy": 15.0, "teji_sell": 15.0,
+              ("HELLO", "Welcome back when you sit down"), ("TEJI", "Teji Mandi buy / sell mail"),
+              ("REBAL", "Teji portfolio rebalance: red / white strobe (also at night)"))
+LED_FX_SECS = {"wicket": 3.0, "profit": 3.0, "sl": 3.0, "target": 3.0, "break": 8.0, "hello": 2.0, "teji_buy": 15.0, "teji_sell": 15.0, "teji_rebal": 20.0,
                "rainbow": 6.0, "party": 5.0, "police": 5.0, "heartbeat": 5.0, "sparkle": 5.0,
                "nightlight": 10.0, "tap_single": 0.35, "tap_double": 0.7, "tap_long": 1.0,
                "rot_on": 1.2, "rot_off": 1.2}
@@ -9609,7 +9780,8 @@ def leds_show(cols):
 def led_event(name):
     """Play a short effect, if that kind of event is switched on (or always, for tests)."""
     global led_fx
-    key = {"sl": "ALERTS", "target": "ALERTS", "teji_buy": "TEJI", "teji_sell": "TEJI"}.get(name, name.upper())
+    key = {"sl": "ALERTS", "target": "ALERTS", "teji_buy": "TEJI", "teji_sell": "TEJI",
+           "teji_rebal": "REBAL"}.get(name, name.upper())
     if name != "rainbow" and (cfg("LED_" + key) or "on") == "off":
         return
     if night_now and (cfg("LED_NIGHT") or "off") != "on":
@@ -9677,6 +9849,11 @@ def led_frame(now):
             if int(t / 1.5) % 2 == 0:
                 return _spin(t, col, name == "teji_sell", tail=7)
             return [_scale(col, 0.2 + 0.8 * (0.5 - 0.5 * math.cos(t * 6.3)))] * n
+        elif name == "teji_rebal":                      # critical: red / white strobe, then red flashes
+            if int(t / 1.2) % 2 == 0:
+                red_first = int(t * 8) % 2 == 0
+                return [(255, 0, 0) if (i % 2 == 0) == red_first else (255, 255, 255) for i in range(n)]
+            return [(255, 0, 0) if int(t * 6) % 2 == 0 else (0, 0, 0)] * n
         elif name == "tap_single":                      # one white blink
             return [(255, 255, 255)] * n if t < 0.2 else [(0, 0, 0)] * n
         elif name == "tap_double":                      # two white blinks
@@ -9948,6 +10125,10 @@ while True:
         btn_was = not pressed
         if pressed or (boot is not None and not boot.value):
             pres_poke = now_m                # a button press keeps the screen on too
+            if rebal_screen.alert is not None:   # a press stops the rebalance alarm (and does nothing else)
+                rebal_screen.stop("a board button")
+                switch = False
+                boot_was = False
             if screen_asleep:                # ...and the first press only wakes it
                 pres_wake(now_m)
                 switch = False
