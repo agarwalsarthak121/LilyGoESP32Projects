@@ -4,11 +4,9 @@ A Wi-Fi desk dashboard for the **LilyGO T-Display-S3** (ESP32-S3, 1.9" 320×170 
 
 | | |
 |---|---|
-| ![Weather](docs/aura-weather.png) | ![Portfolio](docs/aura-portfolio.png) |
-| ![Markets](docs/aura-markets.png) | ![Cricket](docs/aura-cricket.png) |
-| ![News](docs/aura-news.png) | ![Night clock](docs/aura-night.png) |
+![Retro terminal look](docs/theme-terminal.png)
 
-*(The default **aura** look. Previews are from the desktop simulator with sample data. The original grey look is still available as [`THEME = "classic"`](#looks-themes).)*
+*(The default **retro terminal** look. There are five more: glass cards, neon, minimal e-ink, aura and the original grey classic; see [Looks](#looks-themes). Previews are from the desktop simulator with sample data.)*
 
 ## Screens
 
@@ -32,9 +30,26 @@ A Wi-Fi desk dashboard for the **LilyGO T-Display-S3** (ESP32-S3, 1.9" 320×170 
 
 ## Looks (themes)
 
-`THEME` in `settings.toml` picks the look; the board's web page (`/theme`) can switch it too, without editing files.
+Pick the look on the board's **Settings** page (or `/theme`, which lists them all); the board restarts to switch. `THEME` in `settings.toml` sets it too. Six looks:
 
-### `aura` (default)
+| Look | `THEME` | Style |
+|---|---|---|
+| **Retro terminal** (default) | `terminal` | Phosphor green on black with scanlines, boxy windows, blocky pixel numbers; amber and red for warnings and losses |
+| **Glass cards** | `glass` | Deep blue-violet gradients (tinted by each screen's mood), frosted cards with light edges, soft pastel colours |
+| **Neon / cyberpunk** | `neon` | Black and purple, glowing cyan and magenta card edges, a synthwave grid on the floor |
+| **Minimal e-ink** | `eink` | Calm black and white, thin grey outlines, a single teal accent (and a muted red for losses) |
+| **Aura** | `aura` | A different visual language per screen (below) |
+| **Classic** | `classic` | The original grey look |
+
+| Retro terminal | Glass cards |
+|---|---|
+| ![Retro terminal](docs/theme-terminal.png) | ![Glass cards](docs/theme-glass.png) |
+| **Neon / cyberpunk** | **Minimal e-ink** |
+| ![Neon](docs/theme-neon.png) | ![E-ink](docs/theme-eink.png) |
+
+Terminal, glass, neon and e-ink are "skins" on the aura layouts: every colour goes through one mapping (`tc()` for text, `tf()` for fills) that repaints it in the skin's palette while keeping its meaning (gains stay good, losses bad, warnings warm), and backdrops, cards and pills get the skin's background, card fill and edge. The night clock still dims. Retro terminal also uses the pixel fonts in `fonts/px/` (made by [`tools/fonts/make_pixel_fonts.py`](../tools/fonts/make_pixel_fonts.py)); without them it falls back to the normal fonts. The animations keep their own colours in every look.
+
+### `aura`
 
 Each screen borrows a different, well-known visual language, so you can tell them apart from across the room:
 
@@ -181,7 +196,7 @@ Open `http://<board-ip>:8080` on a phone or laptop on the same Wi-Fi:
 | `/pet` | See when the pet last ate and feed it from your phone |
 | `/debug` | Recent errors, speed test and router-uptime results, memory: send a screenshot if something isn't working |
 | `/stat/debug` | What the Stat of the day screen got from Statsguru |
-| `/theme` | Switch between **aura** and **classic** (saved on the board, restarts it); "Use settings.toml" goes back to the `THEME` setting |
+| `/theme` | Switch between the six looks: retro terminal, glass cards, neon, minimal e-ink, aura, classic (saved on the board, restarts it); "Use settings.toml" goes back to the `THEME` setting |
 
 ### Daily Kite login
 
@@ -199,7 +214,7 @@ Most settings can be changed from your phone at `http://<board-ip>:8080/settings
 
 | Key | Default | Meaning |
 |---|---|---|
-| `THEME` | `aura` | `aura` (a different style per screen) or `classic` (the original grey look) |
+| `THEME` | `terminal` | `terminal` (retro green screen), `glass` (frosted cards), `neon` (cyberpunk), `eink` (minimal), `aura` (a different style per screen) or `classic` (the original grey look) |
 | `SCREEN_ORDER` | `weather,ask,todo,portfolio,stocks,heatmap,markets,cricket,stat,news,trivia,net,pet` | Which screens rotate, in order (also available: `clock`, `matrix`, `fire`, `stars`) |
 | `GEMINI_API_KEY` | (none) | Key for the Ask AI screen (settings.toml only) |
 | `GEMINI_MODEL` | `gemini-flash-latest` | Gemini model for Ask AI |

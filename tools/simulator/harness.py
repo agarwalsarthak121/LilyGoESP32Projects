@@ -498,6 +498,32 @@ for yy in range(tb.height):
     tb[0,yy] = tb[0,yy]
 disp.refresh()
 surf = disp._pygame_screen if hasattr(disp, "_pygame_screen") else pygame.display.get_surface()
+if os.environ.get("SHOTS"):              # SHOTS=<dir>: one PNG per screen plus a contact sheet
+    from PIL import Image as _I
+    d = os.environ["SHOTS"]; os.makedirs(d, exist_ok=True)
+    names = [n for n in NS["ALL_SCREENS"] if os.environ.get("ONLY", n) == n or n in os.environ.get("ONLY", "").split(",")]
+    tiles = []
+    for n in names:
+        try:
+            NS["showing"] = n
+            sc = NS["EXTRA"].get(n)
+            if sc is not None:
+                try:
+                    sc.enter(time.monotonic()); sc.tick(time.monotonic()); sc.frame(time.monotonic())
+                except Exception as e:
+                    print("enter/tick", n, repr(e))
+            disp.root_group = NS["ALL_SCREENS"][n]; disp.refresh()
+            f = os.path.join(d, n + ".png"); pygame.image.save(surf, f); tiles.append((n, f))
+        except Exception as e:
+            print("shot failed", n, repr(e))
+    cols = 4; rows = (len(tiles) + cols - 1) // cols
+    sheet = _I.new("RGB", (cols * 332, rows * 190), (40, 40, 40))
+    from PIL import ImageDraw as _D
+    dr = _D.Draw(sheet)
+    for i, (n, f) in enumerate(tiles):
+        x, y = (i % cols) * 332 + 6, (i // cols) * 190 + 16
+        sheet.paste(_I.open(f), (x, y)); dr.text((x, y - 13), n, fill=(255, 255, 0))
+    sheet.save(os.path.join(d, "sheet.png")); print("sheet", len(tiles))
 out = os.environ.get("OUT", "preview.png")
 pygame.image.save(surf, out)
 from PIL import Image

@@ -6,7 +6,7 @@ Hobby builds on the **LilyGO T-Display-S3** (ESP32-S3, 16 MB flash, 8 MB PSRAM, 
 
 | Project | Status | What it is |
 |---|---|---|
-| [**T-Display desk dashboard**](t-display-dashboard/) | Working | Rotating Wi-Fi dashboard in CircuitPython: weather with an analog clock, Zerodha P&L, your picked stocks (LTP, day move, P&L), a to-do board, SENSEX/NIFTY/NASDAQ/S&P 500, live cricket, top India news, a holdings heatmap, cricket stat of the day, trivia, internet health, a portfolio pet dog and night screensavers. Two looks: **aura** (a style per screen) and **classic** |
+| [**T-Display desk dashboard**](t-display-dashboard/) | Working | Rotating Wi-Fi dashboard in CircuitPython: weather with an analog clock, Zerodha P&L, your picked stocks (LTP, day move, P&L), a to-do board, SENSEX/NIFTY/NASDAQ/S&P 500, live cricket, top India news, a holdings heatmap, cricket stat of the day, trivia, internet health, a portfolio pet dog and night screensavers. Six looks, switchable from its Settings page: **retro terminal**, **glass cards**, **neon**, **minimal e-ink**, **aura** and **classic** |
 | "Hey Jarvis" voice assistant | Planned | Wake word on the ESP32-S3 (INMP441 mic, MAX98357A amp), with speech-to-text → Claude → text-to-speech through a small relay server |
 | Analog P&L gauge | Planned | A servo needle on a printed dial showing today's portfolio P&L |
 | Cricket alerts | Planned | Sounds for wickets, fours and sixes through the I2S amp |
@@ -45,7 +45,7 @@ python tools/simulator/dryrun.py                              # real web server 
 SHOW=pet python tools/simulator/strict.py                      # like harness.py, but drawing outside a bitmap fails as on the board
 ```
 
-Useful variables for `harness.py`: `SHOW` (weather, port, markets, cric, news, clock), `THEME` (aura, classic), `FAKE_HOUR` (e.g. 23 for night mode), `WCODE` and `ISDAY` (Open-Meteo weather code and day/night, to preview skies), `LOGIN=1` (fake Kite login with holdings and positions; `POS_FAIL=1` makes the positions call fail, `NO_POS=1` returns none), `STEPS`, `OUT`.
+Useful variables for `harness.py`: `SHOW` (weather, port, markets, cric, news, clock), `THEME` (terminal, glass, neon, eink, aura, classic), `SHOTS=<dir>` (one PNG per screen plus a contact sheet; `ONLY=weather,clock` limits it), `FAKE_HOUR` (e.g. 23 for night mode), `WCODE` and `ISDAY` (Open-Meteo weather code and day/night, to preview skies), `LOGIN=1` (fake Kite login with holdings and positions; `POS_FAIL=1` makes the positions call fail, `NO_POS=1` returns none), `STEPS`, `OUT`.
 
 Outage testing: `WIFI_BOOT_FAILS=3` (router slower than the board), `WIFI_DOWN=100-250` and `NEWIP=1` (Wi-Fi drop between loop steps, new IP after), `NET_DOWN=100-400` (internet down, Wi-Fi fine), `FASTCLOCK=1` (each loop step counts as 1 s of board time), `NVMFILE=nvm.bin` (keep the board's NVM between runs, e.g. to test the saved Kite login), `EVAL='...'` (run code inside the dashboard at step 9).
 

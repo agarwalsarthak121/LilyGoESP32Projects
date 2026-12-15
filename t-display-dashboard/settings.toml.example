@@ -40,8 +40,9 @@ FMP_API_KEY = ""
 # NEWS_PER_VISIT = "10"       # headlines shown before auto-rotate moves on
 
 # --- Look ---
-# THEME = "aura"              # "aura" (default, a style per screen) or "classic" (original grey)
-#                             # the board's web page /theme can switch it too
+# THEME = "terminal"          # "terminal" (default, retro green screen), "glass", "neon", "eink",
+#                             # "aura" (a style per screen) or "classic" (original grey);
+#                             # the board's Settings page (or /theme) can switch it too
 
 # --- Screens and rotation ---
 # GEMINI_API_KEY = ""         # for the Ask AI screen: a key from Google AI Studio (aistudio.google.com)

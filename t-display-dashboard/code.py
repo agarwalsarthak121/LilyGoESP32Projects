@@ -21,7 +21,9 @@
 #   NEWS_COUNT="10"       (how many top headlines to cycle through)
 #   NEWS_SECONDS="6"      (how long each headline stays up)
 #   NEWS_PER_VISIT="10"   (headlines shown before auto-rotate moves on; "2" = short visits)
-#   THEME="aura"          (a different style per screen; "classic" = the original grey look)
+#   THEME="terminal"      (the look: terminal (retro green screen), glass (frosted cards), neon (cyberpunk),
+#                          eink (calm, minimal), aura (a different style per screen), classic (the original
+#                          grey). The Settings page on the board can switch it too.)
 #   NIGHT_SCREEN="clock"  (or an animation: matrix, fire, stars, plasma, fireworks, mystify, pipes, life,
 #                          bounce; "cycle" = a different one every 20 minutes)
 #   ANTHROPIC_API_KEY="sk-ant-..."  (Ask AI and Stock advisor pages; also upload anthropic_roots.pem)
@@ -56,8 +58,8 @@ import wifi
 import adafruit_connection_manager
 import adafruit_requests
 from adafruit_bitmap_font import bitmap_font
-from adafruit_display_text.bitmap_label import Label
-from adafruit_display_shapes.roundrect import RoundRect
+from adafruit_display_text.bitmap_label import Label as _Label
+from adafruit_display_shapes.roundrect import RoundRect as _RoundRect
 from adafruit_httpserver import Server, Request, Response
 
 # ------------------------------------------------------------- settings store
@@ -127,20 +129,33 @@ CRIC_API = "https://api.cricapi.com/v1/"
 RSS_URL = "https://static.cricinfo.com/rss/livescores.xml"
 LOGIN_PORT = 8080
 
-# look: "aura" (default, a different style per screen) or "classic" (the original grey).
-# A choice made on the board's web page is kept in NVM and wins over settings.toml.
-THEMES = ("aura", "classic")
-THEME = (os.getenv("THEME") or "aura").strip().lower()
+# look: "terminal" (default), "glass", "neon", "eink", "aura" (a different style per screen) or
+# "classic" (the original grey). A choice made on the board's web page is kept in NVM and wins over
+# settings.toml. The four "skins" (terminal, glass, neon, eink) use the aura layouts with their own
+# colours, backgrounds and card styles (see SKIN below); terminal also uses the pixel fonts in /fonts/px.
+THEMES = ("aura", "classic", "glass", "neon", "terminal", "eink")
+THEME_ORDER = ("terminal", "glass", "neon", "eink", "aura", "classic")      # as listed on the web pages
+THEME_NAMES = {"terminal": "Retro terminal", "glass": "Glass cards", "neon": "Neon / cyberpunk",
+               "eink": "Minimal e-ink", "aura": "Aura", "classic": "Classic"}
+THEME_ABOUT = {"terminal": "phosphor green on black, scanlines, blocky pixel numbers, amber and red for warnings",
+               "glass": "deep blue-violet gradients, frosted cards, soft pastel colours",
+               "neon": "black and purple, glowing cyan and magenta edges, a synthwave grid",
+               "eink": "calm black and white, thin outlines, one teal accent",
+               "aura": "a different style per screen: living sky, P&L dial, amber trading terminal",
+               "classic": "the original grey look"}
+THEME = (os.getenv("THEME") or "terminal").strip().lower()
 THEME_FROM_WEB = False
 try:
-    if microcontroller.nvm[0] in (1, 2):
+    if 1 <= microcontroller.nvm[0] <= len(THEMES):
         THEME = THEMES[microcontroller.nvm[0] - 1]
         THEME_FROM_WEB = True
 except Exception:  # noqa: BLE001 - no NVM on this build
     pass
 if THEME not in THEMES:
-    THEME = "aura"
+    THEME = "terminal"
 CLASSIC = THEME == "classic"
+SKIN = THEME in ("glass", "neon", "terminal", "eink")
+TERM = THEME == "terminal"
 
 WEATHER_EVERY = 10 * 60
 AIR_EVERY = 30 * 60
@@ -193,13 +208,25 @@ pal[I_BLACK] = BLACK
 pal[I_WHITE] = WHITE
 
 # ------------------------------------------------------------- fonts
-F_BIG = bitmap_font.load_font("/fonts/big.pcf")
-F_MONEY = bitmap_font.load_font("/fonts/money.pcf")
-F_TIME = bitmap_font.load_font("/fonts/time.pcf")
-F_TITLE = bitmap_font.load_font("/fonts/title.pcf")
-F_MED = bitmap_font.load_font("/fonts/med.pcf")
-F_NEWS = bitmap_font.load_font("/fonts/news24.pcf")    # headline, readable across the room
-F_NEWS2 = bitmap_font.load_font("/fonts/news20.pcf")   # for headlines too long for 24 px
+
+
+def _font(name):
+    """The terminal look uses the blocky pixel versions in /fonts/px when they're on the board."""
+    if TERM:
+        try:
+            return bitmap_font.load_font("/fonts/px/" + name)
+        except OSError:
+            pass
+    return bitmap_font.load_font("/fonts/" + name)
+
+
+F_BIG = _font("big.pcf")
+F_MONEY = _font("money.pcf")
+F_TIME = _font("time.pcf")
+F_TITLE = _font("title.pcf")
+F_MED = _font("med.pcf")
+F_NEWS = _font("news24.pcf")    # headline, readable across the room
+F_NEWS2 = _font("news20.pcf")   # for headlines too long for 24 px
 F_SMALL = terminalio.FONT
 
 # ------------------------------------------------------------- drawing helpers
@@ -310,8 +337,8 @@ class Ticker:
             rrect(x - 4, y - 2, w + 8, 18, 3, box)
         self.bmp = displayio.Bitmap(self.W, self.H, 2)
         p = displayio.Palette(2)
-        p[0] = GREYS[10] if bg is None else bg
-        p[1] = GREYS[1] if fg is None else fg
+        p[0] = ((SK["card"] if SKIN else GREYS[10]) if bg is None else bg)
+        p[1] = tc(GREYS[1] if fg is None else fg)
         self.pal = p
         root.append(displayio.TileGrid(self.bmp, pixel_shader=p, x=x, y=y))
         self.src = render_strip(F_SMALL, " ", self.H, 10)
@@ -433,10 +460,21 @@ class AnalogClock:
                 self.tip.x, self.tip.y = tx, ty
 
     def colours(self, face, rim, minor, major, hour, minute, second, numbers=None):
+        if SKIN:                        # the skin's dial: dark face, its edge colour, bright ticks and hands
+            k = 0.4 if luma(face) < 30 and luma(hour) < 160 else 1.0      # the dimmed night clock
+            face, rim = SK["card"], _cscale(SK["edge"], k)
+            minor, major, hour, minute = tuple(_cscale(tc(c), k) for c in (0x8A9099, 0xFFFFFF, 0xFFFFFF, 0xE0E0E0))
+            for i, col in enumerate((face, rim, minor, major)):
+                self.fpal[i + 1] = col
+            for i, col in enumerate((hour, minute, _cscale(tf(second), k), _cscale(tf(second), k))):
+                self.hpal[i] = col
+            for n in self.nums:                     # labels map their own colour: pass the raw one
+                n.color = 0xFFFFFF if k == 1.0 else (numbers if numbers is not None else 0x5A3A0A)
+            return
         for i, col in enumerate((face, rim, minor, major)):
-            self.fpal[i + 1] = col
+            self.fpal[i + 1] = tf(col)
         for i, col in enumerate((hour, minute, second, second)):
-            self.hpal[i] = col
+            self.hpal[i] = tf(col)
         for n in self.nums:
             n.color = numbers if numbers is not None else major
 
@@ -470,6 +508,234 @@ def luma(c):
     return (((c >> 16) & 255) * 299 + ((c >> 8) & 255) * 587 + (c & 255) * 114) // 1000
 
 
+# ------------------------------------------------------------- SKINS
+# THEME = terminal / glass / neon / eink: every colour the screens use goes through tc() (text) or
+# tf() (fills, bars, icons, palettes), which repaints it in the skin's colours while keeping what it
+# means (gains stay "good", losses stay "bad", warnings stay warm). Backdrops, cards and pills get the
+# skin's own background, card fill and edge. With aura and classic, tc() and tf() change nothing.
+
+def _hsv(c):
+    r, g, b = (c >> 16) & 255, (c >> 8) & 255, c & 255
+    mx, mn = max(r, g, b), min(r, g, b)
+    d = mx - mn
+    if d == 0:
+        h = 0.0
+    elif mx == r:
+        h = ((g - b) / d) % 6
+    elif mx == g:
+        h = (b - r) / d + 2
+    else:
+        h = (r - g) / d + 4
+    return h * 60.0, (d / mx if mx else 0.0), mx / 255.0
+
+
+def hsv(h, s, v):
+    h = (h % 360) / 60.0
+    i = int(h)
+    f = h - i
+    p, q, t = v * (1 - s), v * (1 - s * f), v * (1 - s * (1 - f))
+    r, g, b = ((v, t, p), (q, v, p), (p, v, t), (p, q, v), (t, p, v), (v, p, q))[i % 6]
+    return (int(r * 255 + 0.5) << 16) | (int(g * 255 + 0.5) << 8) | int(b * 255 + 0.5)
+
+
+def _cscale(c, k):
+    k = max(0.0, min(1.0, k))
+    return (int(((c >> 16) & 255) * k) << 16) | (int(((c >> 8) & 255) * k) << 8) | int((c & 255) * k)
+
+
+def _grey(k):
+    g = max(0, min(255, int(k * 255)))
+    return (g << 16) | (g << 8) | g
+
+
+def _family(h, s, v):
+    """What a colour means: 'grey', 'red' (loss, alert), 'warm' (warning, gold), 'green' (gain), 'cool'."""
+    if s < 0.32 or v < 0.22:
+        return "grey"
+    if h < 18 or h >= 300:
+        return "red"
+    if h < 68:
+        return "warm"
+    if h < 165:
+        return "green"
+    return "cool"
+
+
+# each skin: ink (dark text on bright fills), the text / fill colour for every family, and the
+# background stops, card tint, card edge, edge glow and grid for backdrops and the screen background
+SK = {
+    "terminal": {"ink": 0x000000, "fg": 0x46FF78, "red": 0xFF5A48, "warm": 0xFFB31A, "green": 0xC4FFD2,
+                 "cool": 0x5CF0DC, "stops": (0x000000, 0x021007, 0x04180B), "tint": 0x0B3A18, "amount": 0.42,
+                 "edge": 0x1F9A48, "card": 0x051A0B, "scan": True},
+    "neon": {"ink": 0x05010C, "red": 0xFF2D6F, "warm": 0xFFD21F, "green": 0x39FF6E, "cool": 0x19E6FF,
+             "stops": (0x020008, 0x0B0220, 0x18063C), "tint": 0x000000, "amount": 0.62,
+             "edge": 0x19E6FF, "card": 0x0A0418, "grid": 0x4A1258},
+    "eink": {"ink": 0x000000, "red": 0xE58A8A, "acc": 0x7FDCC8, "stops": (0x000000, 0x000000),
+             "tint": 0x000000, "amount": 0.0, "edge": 0x3A3A3A, "card": 0x000000},
+    "glass": {"ink": 0x0B1020, "stops": (0x101A45, 0x24205C, 0x3A1F66), "tint": 0xFFFFFF, "amount": 0.13,
+              "edge": 0x6E78B4, "card": 0x2A3263},
+}.get(THEME, {})
+
+_TCACHE = {}
+
+
+def _skin(c, text_):
+    h, s, v = _hsv(c)
+    L = luma(c) / 255
+    fam = _family(h, s, v)
+    if text_ and L < 0.1:
+        return SK["ink"]                               # near-black text sits on a bright fill: keep it dark
+    if THEME == "terminal":
+        if fam == "grey":
+            return _cscale(SK["fg"], (0.42 + 0.58 * L) if text_ else min(1.0, L ** 1.3 * 0.95))
+        return _cscale(SK[fam], (max(v, 0.72) if v >= 0.5 else v * 1.15) if text_ else v)
+    if THEME == "neon":
+        if fam == "grey":
+            if text_:
+                return 0xF2F4FF if L > 0.72 else mix(0x6A5AA8, 0xA8E4FF, max(0.0, (L - 0.1) / 0.62))
+            return mix(0x07020F, 0x2A1450, L / 0.25) if L < 0.25 else mix(0x2A1450, 0x8FD6FF, (L - 0.25) / 0.75)
+        return _cscale(SK[fam], (1.0 if v >= 0.5 else v * 1.4) if text_ else max(v, 0.35))
+    if THEME == "eink":
+        if fam == "grey":
+            return _grey((0.45 + 0.55 * L) if text_ else L ** 1.1)
+        col = SK["red"] if fam == "red" else SK["acc"]
+        return _cscale(col, (max(v, 0.75) if v >= 0.5 else v * 1.2) if text_ else v)
+    # glass: soft pastels on deep blue-violet
+    if fam == "grey":
+        if text_:
+            return 0xF4F6FF if L > 0.7 else mix(0x8A93B8, 0xE6EAF7, max(0.0, (L - 0.1) / 0.6))
+        return mix(c, 0x2B3566, 0.35) if L < 0.4 else mix(c, 0xDDE3FF, 0.3)
+    return hsv(h, min(s, 0.5), 1.0 if v >= 0.5 else v * 1.4) if text_ else hsv(h, min(s, 0.62), v)
+
+
+def _mapped(c, text_):
+    if not SKIN or c is None:
+        return c
+    key = c * 2 + (1 if text_ else 0)
+    out = _TCACHE.get(key)
+    if out is None:
+        if len(_TCACHE) > 400:                          # colours that follow live data keep changing
+            _TCACHE.clear()
+        out = _TCACHE[key] = _skin(c, text_)
+    return out
+
+
+def tc(c):
+    """A text colour in the current skin."""
+    return _mapped(c, True)
+
+
+def tf(c):
+    """A fill / palette colour in the current skin."""
+    return _mapped(c, False)
+
+
+def tm(c):
+    """Pixel art (the pet): one-colour shading in terminal and e-ink, the usual mapping otherwise."""
+    if THEME in ("terminal", "eink") and c:
+        L = luma(c) / 255
+        return _cscale(SK["fg"], 0.15 + 0.85 * L) if TERM else _grey(0.12 + 0.88 * L)
+    return tf(c)
+
+
+def tband(c):
+    """A coloured band with light text on it: dimmed in the dark skins so the text stays readable."""
+    if THEME in ("terminal", "neon", "eink"):
+        return _cscale(tf(c), 0.38)
+    return tf(c)
+
+
+def skin_card(fill, outline):
+    """(fill, edge) for a rounded box: dark boxes become the skin's cards, coloured ones tinted pills."""
+    if fill is None:
+        return None, (None if outline is None else tc(outline))
+    h, s, v = _hsv(fill)
+    if _family(h, s, v) == "grey" and luma(fill) < 110:
+        return SK["card"], (SK["edge"] if outline is None else tc(outline))
+    edge = tf(fill)
+    if THEME == "eink":
+        return 0x000000, edge
+    if THEME == "glass":
+        return hsv(h, min(s, 0.55), min(v, 0.62)), mix(edge, 0xFFFFFF, 0.35)
+    return _cscale(edge, 0.30), edge                    # terminal, neon: a dim tint with a bright edge
+
+
+def skin_backdrop(stops):
+    """Background stops, card tint, card amount, edge, glow and grid colours for a backdrop."""
+    best, hue = 0.15, None
+    for c in stops:
+        h, s, v = _hsv(c)
+        if s * v > best:
+            best, hue = s * v, h
+    if THEME == "glass":
+        h = 228 if hue is None else hue
+        if h >= 345 or h < 100:                        # warm skies: violet to rose, not muddy brown
+            h = 295 + ((h + 15) % 360) / 115 * 45
+        st = (hsv(h, 0.72, 0.16), hsv(h + 22, 0.62, 0.27), hsv(h + 48, 0.56, 0.36))
+        return st, SK["tint"], SK["amount"], hsv(h + 22, 0.30, 0.75), None, None
+    if THEME == "neon":
+        edge = SK["edge"] if hue is None else tf(hsv(hue, 1.0, 1.0))
+        eh = _hsv(edge)[0]
+        grid = SK["grid"] if 150 <= eh < 270 else 0x0A3A50
+        return SK["stops"], SK["tint"], SK["amount"], edge, _cscale(edge, 0.38), grid
+    return SK["stops"], SK["tint"], SK["amount"], SK["edge"], None, None
+
+
+if SKIN:                            # the grey palette of rect() follows the skin too
+    for _i, _g in enumerate(GREYS):
+        pal[_i] = tf(_g)
+    pal[I_BLACK], pal[I_WHITE] = tf(BLACK), tf(WHITE)
+
+
+class Label(_Label):
+    """bitmap_label.Label whose colour follows the skin (also when it changes later)."""
+
+    @property
+    def color(self):
+        return self._color
+
+    @color.setter
+    def color(self, new_color):
+        new_color = tc(new_color)
+        self._color = new_color
+        if new_color is not None:
+            self._palette[1] = new_color
+            self._palette.make_opaque(1)
+        else:
+            self._palette[1] = 0
+            self._palette.make_transparent(1)
+
+
+class RoundRect(_RoundRect):
+    """RoundRect drawn as the skin's card or pill (also when its fill changes later)."""
+
+    def __init__(self, x, y, width, height, r, *, fill=None, outline=None, stroke=1):
+        if SKIN:
+            if TERM:
+                r = min(r, 2)                           # boxy, like a text-mode window
+            fill, edge = skin_card(fill, outline)
+            outline = edge if edge is not None else outline
+        _RoundRect.__init__(self, x, y, width, height, r, fill=fill, outline=outline, stroke=stroke)
+
+    @property
+    def fill(self):
+        return self._palette[2]
+
+    @fill.setter
+    def fill(self, color):
+        edge = None
+        if SKIN:
+            color, edge = skin_card(color, None)
+        if color is None:
+            self._palette[2] = 0
+            self._palette.make_transparent(2)
+        else:
+            self._palette[2] = color
+            self._palette.make_opaque(2)
+        if edge is not None:
+            self._palette[1] = edge
+
+
 class Ghost:
     """Stands in for a label that a theme doesn't show."""
 
@@ -485,19 +751,26 @@ _DITHER = (0.0, 0.5, 0.25, 0.75)
 
 class Backdrop:
     """Full-screen vertical gradient with frosted 'glass' cards, drawn once.
-    Recolouring only rewrites the palette, so a new sky or mood is instant."""
+    Recolouring only rewrites the palette, so a new sky or mood is instant.
+    Skins also draw an edge round each card (index 2N), a glow outside it (2N+1, neon), a
+    perspective grid on the background (2N+2, neon) and scanlines (terminal)."""
 
     N = 16
 
     def __init__(self, group, cards=(), stripes=0):
         n = self.N
-        self.bmp = displayio.Bitmap(320, 170, 2 * n)
-        self.pal = displayio.Palette(2 * n)
+        self.bmp = displayio.Bitmap(320, 170, 2 * n + 3)
+        self.pal = displayio.Palette(2 * n + 3)
+        scan = SKIN and SK.get("scan")
+        if SKIN and THEME != "glass":
+            stripes = 0
         for y in range(170):
             v = y / 169 * (n - 1)
             lv = int(v)
             if v - lv > _DITHER[y % 4] and lv < n - 1:   # ordered dither: no banding
                 lv += 1
+            if scan and y % 3 == 2:
+                lv = 0                                    # a dark scanline
             bitmaptools.fill_region(self.bmp, 0, y, 320, y + 1, lv)
             if stripes and lv < n - 1:                    # mown-pitch stripes
                 for sx in range(stripes, 320, 2 * stripes):
@@ -507,9 +780,56 @@ class Backdrop:
                     dy = cy + r - y if y < cy + r else (y - (cy + ch - r - 1) if y >= cy + ch - r else 0)
                     inset = r - int((r * r - dy * dy) ** 0.5) if dy > 0 else 0
                     bitmaptools.fill_region(self.bmp, cx + inset, y, cx + cw - inset, y + 1, n + lv)
+        if SKIN:
+            if THEME == "neon":
+                self._grid(n)
+            for cx, cy, cw, ch, r in cards:
+                if THEME == "neon":
+                    self._edge(cx - 1, cy - 1, cw + 2, ch + 2, r + 1, 2 * n + 1, n)
+                self._edge(cx, cy, cw, ch, r, 2 * n, None)
         group.append(displayio.TileGrid(self.bmp, pixel_shader=self.pal))
 
+    def _edge(self, cx, cy, cw, ch, r, idx, below):
+        """A 1 px rounded outline; with `below`, only over background pixels."""
+        b = self.bmp
+        prev = None
+        for y in range(max(0, cy), min(170, cy + ch)):
+            dy = cy + r - y if y < cy + r else (y - (cy + ch - r - 1) if y >= cy + ch - r else 0)
+            inset = r - int((r * r - dy * dy) ** 0.5) if dy > 0 else 0
+            x0, x1 = cx + inset, cx + cw - inset - 1
+            if y in (cy, cy + ch - 1):
+                spans = ((x0, x1),)
+            else:
+                a = inset if prev is None else min(inset, prev)
+                bb = inset if prev is None else max(inset, prev)
+                spans = ((cx + a, cx + bb), (cx + cw - bb - 1, cx + cw - a - 1))
+            for xa, xb in spans:
+                for x in range(max(0, xa), min(319, xb) + 1):
+                    if below is None or b[x, y] < below:
+                        b[x, y] = idx
+            prev = inset
+
+    def _grid(self, n):
+        """A synthwave floor: lines running to a vanishing point, only on the background."""
+        b = self.bmp
+        idx = 2 * n + 2
+        for y in (142, 146, 151, 157, 164):
+            for x in range(320):
+                if b[x, y] < n:
+                    b[x, y] = idx
+        vx, vy = 160, 124
+        for bx in range(-480, 801, 80):
+            for y in range(140, 170):
+                x = int(vx + (bx - vx) * (y - vy) / (169 - vy))
+                if 0 <= x < 320 and b[x, y] < n:
+                    b[x, y] = idx
+
     def colours(self, stops, glass=0x000000, amount=0.32):
+        if SKIN:
+            stops, glass, amount, edge, glow, grid = skin_backdrop(stops)
+            self.pal[2 * self.N] = edge
+            self.pal[2 * self.N + 1] = glow if glow is not None else edge
+            self.pal[2 * self.N + 2] = grid if grid is not None else stops[-1]
         for i, c in enumerate(ramp(stops, self.N)):
             self.pal[i] = c
             self.pal[self.N + i] = mix(c, glass, amount)
@@ -521,12 +841,27 @@ class Backdrop:
         return self.pal[min(self.N - 1, int(y / 169 * (self.N - 1) + 0.5))]
 
 
+_SKIN_BG = []
+
+
+def skin_screen_bg():
+    """The skin's background for screens without their own: one shared bitmap, a TileGrid each."""
+    if not SKIN or THEME == "eink":
+        return None
+    if not _SKIN_BG:
+        bd = Backdrop(displayio.Group())
+        bd.colours((0x182A70, 0x3A1F7A) if THEME == "glass" else (0x000000, 0x000000))
+        _SKIN_BG.append(bd)
+    bd = _SKIN_BG[0]
+    return displayio.TileGrid(bd.bmp, pixel_shader=bd.pal)
+
+
 def ring(group, x, y, r, colour, width=2):
     """A small hollow circle (the degree sign for big numbers)."""
     bmp = displayio.Bitmap(2 * r + 1, 2 * r + 1, 2)
     p = displayio.Palette(2)
     p.make_transparent(0)
-    p[1] = colour
+    p[1] = tf(colour)
     _circle(bmp, r, r, r, 1)
     _circle(bmp, r, r, r - width, 0)
     tg = displayio.TileGrid(bmp, pixel_shader=p, x=x, y=y)
@@ -544,7 +879,7 @@ class WeatherIcon:
         self.bmp = displayio.Bitmap(self.W, self.H, len(self.COLS))
         p = displayio.Palette(len(self.COLS))
         for i, c in enumerate(self.COLS):
-            p[i] = c
+            p[i] = tf(c)
         p.make_transparent(0)
         group.append(displayio.TileGrid(self.bmp, pixel_shader=p, x=x, y=y))
         self.kind = None
@@ -620,9 +955,9 @@ class Gauge:
         p = displayio.Palette(nb + 3)
         p.make_transparent(0)
         for i, c in enumerate(self.BANDS):
-            p[i + 1] = c
-        p[nb + 1] = 0xE8E8E8                     # ticks
-        p[nb + 2] = 0x2A2E33
+            p[i + 1] = tf(c)
+        p[nb + 1] = tf(0xE8E8E8)                     # ticks
+        p[nb + 2] = tf(0x2A2E33)
         ri = r - ring_w
         for yy in range(r + 1):
             dy = r - yy
@@ -641,8 +976,8 @@ class Gauge:
                                       int(r + dx * (ri - 2) + o), int(r + dy * (ri - 2)), nb + 1)
         group.append(displayio.TileGrid(bmp, pixel_shader=p, x=cx - r, y=cy - r))
         self.npal = displayio.Palette(2)
-        self.npal[0] = 0xFFFFFF
-        self.npal[1] = 0x16191D
+        self.npal[0] = tf(0xFFFFFF)
+        self.npal[1] = tf(0x16191D)
         self.needle = vectorio.Polygon(pixel_shader=self.npal, points=[(0, 0), (1, 0), (0, 1)],
                                        x=cx, y=cy, color_index=0)
         group.append(self.needle)
@@ -748,7 +1083,7 @@ if CLASSIC:
     lbl_wdaypct = text(F_SMALL, "", 238, 62, GREYS[6])
     wx_daybar = displayio.Bitmap(72, 3, 3)
     wx_daypal = displayio.Palette(3)
-    wx_daypal[0], wx_daypal[1], wx_daypal[2] = GREYS[8], GREEN, GREYS[10]
+    wx_daypal[0], wx_daypal[1], wx_daypal[2] = tf(GREYS[8]), tf(GREEN), tf(GREYS[10])
     root.append(displayio.TileGrid(wx_daybar, pixel_shader=wx_daypal, x=238, y=78))
 
     tile_vals = []
@@ -782,7 +1117,7 @@ else:
     lbl_wdaypct = text(F_SMALL, "", 252, 60, 0xD5DEE8)
     wx_daybar = displayio.Bitmap(56, 3, 3)
     wx_daypal = displayio.Palette(3)
-    wx_daypal[0], wx_daypal[1], wx_daypal[2] = 0x5C6B7A, 0xFFD27A, 0
+    wx_daypal[0], wx_daypal[1], wx_daypal[2] = tf(0x5C6B7A), tf(0xFFD27A), tf(0)
     root.append(displayio.TileGrid(wx_daybar, pixel_shader=wx_daypal, x=252, y=78))
     tile_vals = []
     for i, name in enumerate(("HUM %", "WIND", "PM2.5")):
@@ -979,7 +1314,7 @@ else:
     for i in range(2):
         y0 = 45 + i * 48
         bp = displayio.Palette(1)
-        bp[0] = 0x2A2F36
+        bp[0] = tf(0x2A2F36)
         blk = vectorio.Rectangle(pixel_shader=bp, width=64, height=44, x=5, y=y0)
         root.append(blk)
         cric_block.append(bp)
@@ -987,7 +1322,7 @@ else:
         cric_overs.append(text(F_SMALL, "", 78, y0 + 26, 0xBFD3C6))
         cric_score.append(text(F_TIME, "", 306, y0 + 9, WHITE, right=True))
         dot_pal = displayio.Palette(1)
-        dot_pal[0] = 0xE0242F
+        dot_pal[0] = tf(0xE0242F)
         dot = vectorio.Circle(pixel_shader=dot_pal, radius=4, x=84, y=y0 + 14)
         dot.hidden = True
         root.append(dot)
@@ -1054,9 +1389,12 @@ else:
     # Trading terminal: amber on black, one row per index with a change bar.
     mkt_grp = displayio.Group()
     root = mkt_grp
+    _bg = skin_screen_bg()
+    if _bg is not None:
+        root.append(_bg)
     AMBER = 0xFFA028
     mkt_band_pal = displayio.Palette(1)
-    mkt_band_pal[0] = AMBER
+    mkt_band_pal[0] = tf(AMBER)
     root.append(vectorio.Rectangle(pixel_shader=mkt_band_pal, width=320, height=25, x=0, y=0))
     text(F_TITLE, "MARKETS", 7, 2, 0x000000)
     text(F_SMALL, "INDIA  USA", 92, 7, 0x4A2A00)
@@ -1074,7 +1412,7 @@ else:
         if i:
             rect(6, y, 308, 1, 9)
         dp = displayio.Palette(1)
-        dp[0] = 0x3A3A3A
+        dp[0] = tf(0x3A3A3A)
         root.append(vectorio.Circle(pixel_shader=dp, radius=4, x=11, y=y + 14))
         mkt_dot.append(dp)
         text(F_MED, ix["name"], 20, y + 6, AMBER)
@@ -1084,14 +1422,15 @@ else:
         rect(268, y + 21, 46, 1, 8)
         rect(290, y + 17, 1, 9, 6)
         bp = displayio.Palette(1)
-        bp[0] = GREEN
+        bp[0] = tf(GREEN)
         bar = vectorio.Rectangle(pixel_shader=bp, width=1, height=5, x=290, y=y + 19)
         bar.hidden = True
         root.append(bar)
         mkt_bar.append(bar)
         mkt_barpal.append(bp)
     rect(6, 146, 308, 1, 8)
-    mkt_ticker = Ticker(10, 151, 300, bg=0x000000, fg=AMBER, box=None)
+    mkt_ticker = Ticker(10, 151, 300, bg=_SKIN_BG[0].colour_at(151) if _SKIN_BG else 0x000000,
+                        fg=AMBER, box=None)
 
     def th_index(i, last, change, pct, is_open):
         mkt_chg[i].text = "%+.2f%%" % pct
@@ -1139,7 +1478,7 @@ else:
     news_bg = Backdrop(root)
     news_bg.colours((0x0C1A3A, 0x08122A, 0x04070F))
     tag = displayio.Palette(1)
-    tag[0] = 0xD7192A
+    tag[0] = tband(0xD7192A)
     root.append(vectorio.Rectangle(pixel_shader=tag, width=104, height=23, x=0, y=0))
     root.append(vectorio.Rectangle(pixel_shader=tag, width=3, height=106, x=7, y=38))
     text(F_TITLE, "TOP STORY", 7, 4, WHITE)
@@ -1175,7 +1514,7 @@ if CLASSIC:
     lbl_cpct = text(F_SMALL, "", 182, 128, GREYS[6])
     day_bar = displayio.Bitmap(130, 5, 3)
     day_pal = displayio.Palette(3)
-    day_pal[0], day_pal[1], day_pal[2] = GREYS[9], GREEN, GREYS[10]
+    day_pal[0], day_pal[1], day_pal[2] = tf(GREYS[9]), tf(GREEN), tf(GREYS[10])
     root.append(displayio.TileGrid(day_bar, pixel_shader=day_pal, x=182, y=146))
     CLK_TEXT = (lbl_cday, lbl_cdate, lbl_cyear, lbl_ctemp, lbl_cdesc, lbl_cpct)
     CLK_DAY_COL = (GREYS[1], GREYS[0], GREYS[5], GREYS[2], GREYS[5], GREYS[6])
@@ -1188,18 +1527,21 @@ if CLASSIC:
                               numbers=0x444444)
             for lbl in CLK_TEXT:
                 lbl.color = 0x4A4A4A
-            day_pal[0], day_pal[1] = 0x141414, 0x1E4A2E
+            day_pal[0], day_pal[1] = tf(0x141414), tf(0x1E4A2E)
         else:
             big_clock.colours(0x0C0C0C, 0x4A4A4A, 0x6A6A6A, 0xE6E6E6, 0xE0E0E0, 0xFFFFFF, 0xFF4848,
                               numbers=0xB4B4B4)
             for lbl, col in zip(CLK_TEXT, CLK_DAY_COL):
                 lbl.color = col
-            day_pal[0], day_pal[1] = GREYS[9], GREEN
+            day_pal[0], day_pal[1] = tf(GREYS[9]), tf(GREEN)
 else:
     # Station clock by day (white Swiss face, red "lollipop" seconds hand);
     # warm amber at night so the bedroom isn't lit blue.
     clock_grp = displayio.Group()
     root = clock_grp
+    _bg = skin_screen_bg()
+    if _bg is not None:
+        root.append(_bg)
     big_clock = AnalogClock(root, 86, 85, 80, numbers=True, tip=True, blunt=True)
     lbl_cday = text(F_TITLE, "", 180, 8, GREYS[1])
     lbl_cdate = text(F_TIME, "", 180, 28, GREYS[0])
@@ -1209,7 +1551,7 @@ else:
     lbl_cpct = text(F_SMALL, "", 182, 128, GREYS[6])
     day_bar = displayio.Bitmap(130, 5, 3)
     day_pal = displayio.Palette(3)
-    day_pal[0], day_pal[1], day_pal[2] = GREYS[9], GREEN, GREYS[10]
+    day_pal[0], day_pal[1], day_pal[2] = tf(GREYS[9]), tf(GREEN), tf(GREYS[10])
     root.append(displayio.TileGrid(day_bar, pixel_shader=day_pal, x=182, y=146))
     CLK_TEXT = (lbl_cday, lbl_cdate, lbl_cyear, lbl_ctemp, lbl_cdesc, lbl_cpct)
     CLK_DAY_COL = (0xFFFFFF, 0xFFFFFF, 0x9A9A9A, 0xE0E0E0, 0x9A9A9A, 0x8A8A8A)
@@ -1221,13 +1563,13 @@ else:
                               numbers=0x5A3A0A)
             for lbl in CLK_TEXT:
                 lbl.color = 0x6A4612
-            day_pal[0], day_pal[1] = 0x140C02, 0x5A3A0A
+            day_pal[0], day_pal[1] = tf(0x140C02), tf(0x5A3A0A)
         else:
             big_clock.colours(0xF6F6F2, 0x8A8F96, 0x3A3D42, 0x111111, 0x111111, 0x111111, 0xD22630,
                               numbers=0x111111)
             for lbl, col in zip(CLK_TEXT, CLK_DAY_COL):
                 lbl.color = col
-            day_pal[0], day_pal[1] = 0x2A2A2A, 0xD22630
+            day_pal[0], day_pal[1] = tf(0x2A2A2A), tf(0xD22630)
 
 DAYS = ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY")
 MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
@@ -1266,8 +1608,13 @@ clock_theme(False)
 class Screen:
     dwell = None                    # seconds on screen when auto-rotating (None = SCREEN_SECONDS)
 
+    PLAIN = False                   # True: no skin background (the animations draw their own)
+
     def __init__(self):
         self.grp = displayio.Group()
+        bg = None if self.PLAIN else skin_screen_bg()
+        if bg is not None:
+            self.grp.append(bg)
 
     def tick(self, now):
         pass
@@ -1297,7 +1644,7 @@ class Screen:
 def _head(title, accent, sub=""):
     """Common header: an accent bar, the title, an optional subtitle and the clock."""
     p = displayio.Palette(1)
-    p[0] = accent
+    p[0] = tf(accent)
     root.append(vectorio.Rectangle(pixel_shader=p, width=3, height=18, x=0, y=3))
     text(F_TITLE, title, 8, 3, WHITE)
     s = text(F_SMALL, sub, 8 + px_width(F_TITLE, title) + 8, 8, 0x8A9099)
@@ -1630,7 +1977,7 @@ class HeatScreen(Screen):
         self.tiles = []
         for _ in range(self.MAX):
             p = displayio.Palette(1)
-            p[0] = 0x2B3037
+            p[0] = tf(0x2B3037)
             r = vectorio.Rectangle(pixel_shader=p, width=1, height=1, x=0, y=0)
             r.hidden = True
             root.append(r)
@@ -1675,7 +2022,7 @@ class HeatScreen(Screen):
             x1, y1 = int(x + w + 0.5), int(y + h + 0.5)
             r.x, r.y = x0 + 1, y0 + 1
             r.width, r.height = max(1, x1 - x0 - 2), max(1, y1 - y0 - 2)
-            p[0] = move_colour(pct)
+            p[0] = tband(move_colour(pct)) if TERM else tf(move_colour(pct))   # green text needs a dim tile
             r.hidden = False
             tw, th = x1 - x0, y1 - y0
             cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
@@ -1743,7 +2090,7 @@ class NetScreen(Screen):
         self.g = displayio.Bitmap(self.N * 3, 46, 5)
         self.g_back = displayio.Bitmap(self.N * 3, 46, 5)
         gp = displayio.Palette(5)
-        gp[0], gp[1], gp[2], gp[3], gp[4] = 0x12161A, 0x2FA7E0, 0xFFB020, 0xE0443A, 0x2A3038
+        gp[0], gp[1], gp[2], gp[3], gp[4] = tf(0x12161A), tf(0x2FA7E0), tf(0xFFB020), tf(0xE0443A), tf(0x2A3038)
         root.append(displayio.TileGrid(self.g, pixel_shader=gp, x=316 - self.N * 3, y=28))
         self.samples = []
         self.t_router = _tile(4, 82, 101, 38, "ROUTER PING")
@@ -2026,7 +2373,7 @@ class TriviaScreen(Screen):
         root = self.grp
         self.sub, self.clock = _head("TRIVIA", 0xFFB020)
         self.bar_pal = displayio.Palette(1)
-        self.bar_pal[0] = 0xFFB020
+        self.bar_pal[0] = tf(0xFFB020)
         self.bar = vectorio.Rectangle(pixel_shader=self.bar_pal, width=312, height=3, x=4, y=24)
         root.append(self.bar)
         self.q_med = [text(F_MED, "", 6, 31 + i * 18, WHITE) for i in range(4)]
@@ -2125,13 +2472,13 @@ class TriviaScreen(Screen):
             med.color = small.color = 0xE6EAEE
         self.t0 = now
         self.revealed = False
-        self.bar_pal[0] = 0xFFB020
+        self.bar_pal[0] = tf(0xFFB020)
 
     def reveal(self, now):
         self.revealed = True
         self.t0 = now
         self.bar.width = 312
-        self.bar_pal[0] = 0x1E9E50
+        self.bar_pal[0] = tf(0x1E9E50)
         for i, (box, letter, med, small, x, y) in enumerate(self.cells):
             if i == self.q[2]:
                 box.fill = 0x1E9E50
@@ -2222,26 +2569,26 @@ class PetScreen(Screen):
         root = self.grp
         self.sub, self.clock = _head(PET_NAME.upper(), 0xD9A066, "YOUR PORTFOLIO DOG")
         sh = displayio.Palette(1)
-        sh[0] = 0x1C2026
+        sh[0] = tf(0x1C2026)
         root.append(vectorio.Polygon(pixel_shader=sh, x=66, y=136, points=[
             (int(32 * math.cos(a * math.pi / 8)), int(5 * math.sin(a * math.pi / 8))) for a in range(16)]))
         self.bmp = displayio.Bitmap(self.W, self.H, len(PCOL))
         pp = displayio.Palette(len(PCOL))
         for i, c in enumerate(PCOL):
-            pp[i] = c
+            pp[i] = tm(c)
         pp.make_transparent(0)
         self.pal = pp
         self.sprite = displayio.Group(scale=2, x=8, y=36)
         self.sprite.append(displayio.TileGrid(self.bmp, pixel_shader=pp))
         root.append(self.sprite)
         hp = displayio.Palette(1)
-        hp[0] = 0xFF4D6D
+        hp[0] = tf(0xFF4D6D)
         self.heart = vectorio.Polygon(pixel_shader=hp, points=[(0, 2), (2, 0), (4, 2), (6, 0), (8, 2),
                                                                (4, 7)], x=0, y=0)
         self.heart.hidden = True
         root.append(self.heart)
         tp = displayio.Palette(1)
-        tp[0] = 0x6EC6FF
+        tp[0] = tf(0x6EC6FF)
         self.tear = vectorio.Circle(pixel_shader=tp, radius=3, x=0, y=0)
         self.tear.hidden = True
         root.append(self.tear)
@@ -2253,7 +2600,7 @@ class PetScreen(Screen):
         self.bars = []
         for y in (103, 121):
             bp = displayio.Palette(2)
-            bp[0], bp[1] = 0x2A3038, 0x5BD16B
+            bp[0], bp[1] = tf(0x2A3038), tf(0x5BD16B)
             b = displayio.Bitmap(140, 8, 2)
             root.append(displayio.TileGrid(b, pixel_shader=bp, x=170, y=y))
             self.bars.append((b, bp))
@@ -2467,7 +2814,7 @@ class PetScreen(Screen):
 
     def bar(self, i, frac, colour):
         b, p = self.bars[i]
-        p[1] = colour
+        p[1] = tf(colour)
         b.fill(0)
         w = int(max(0.0, min(1.0, frac)) * b.width)
         if w:
@@ -2630,16 +2977,16 @@ class TodoScreen(Screen):
             box = RoundRect(6, y + 3, 14, 14, 3, fill=None, outline=0x8B7CF6, stroke=2)
             root.append(box)
             tp = displayio.Palette(1)
-            tp[0] = 0x8B7CF6
+            tp[0] = tf(0x8B7CF6)
             tick = vectorio.Polygon(pixel_shader=tp, x=6, y=y + 3,
                                     points=[(2, 7), (5, 10), (12, 3), (12, 6), (5, 13), (2, 10)])
             root.append(tick)
             pp = displayio.Palette(1)
-            pp[0] = 0xFF5A5A
+            pp[0] = tf(0xFF5A5A)
             pri = vectorio.Rectangle(pixel_shader=pp, x=0, y=y + 2, width=3, height=16)
             root.append(pri)
             sp = displayio.Palette(1)
-            sp[0] = 0x6A727B
+            sp[0] = tf(0x6A727B)
             strike = vectorio.Rectangle(pixel_shader=sp, x=26, y=y + 10, width=1, height=1)
             root.append(strike)
             lbl = text(F_MED, "", 26, y + 1, WHITE)
@@ -3124,10 +3471,10 @@ class StocksScreen(Screen):
             for colour, pts, dy in ((GREEN, [(0, 11), (7, 0), (14, 11)], 5),   # up
                                     (RED, [(0, 0), (14, 0), (7, 11)], 5)):    # down
                 p = displayio.Palette(1)
-                p[0] = colour
+                p[0] = tf(colour)
                 shapes.append(vectorio.Polygon(pixel_shader=p, x=3, y=y + dy, points=pts))
             fp = displayio.Palette(1)
-            fp[0] = 0x6A727B
+            fp[0] = tf(0x6A727B)
             shapes.append(vectorio.Rectangle(pixel_shader=fp, x=3, y=y + 9, width=14, height=3))
             for s in shapes:
                 s.hidden = True
@@ -4021,12 +4368,12 @@ class RebalScreen(Screen):
         Screen.__init__(self)
         root = self.grp
         self.bg = displayio.Palette(1)
-        self.bg[0] = 0xB00020
+        self.bg[0] = tband(0xB00020)
         root.append(vectorio.Rectangle(pixel_shader=self.bg, width=320, height=170, x=0, y=0))
         text(F_TITLE, "TEJI MANDI", 8, 4, WHITE)
         self.clock = text(F_TITLE, "--:--", 314, 4, WHITE, right=True)
         self.name = text(F_MED, "", 160, 42, 0xFFE0E0, center=True)
-        text(F_NEWS, "REBALANCE", 160, 72, WHITE, center=True)
+        text(F_NEWS, "REBALANCE", 160, 72, 0xFF4040 if THEME in ("terminal", "neon") else WHITE, center=True)
         text(F_MED, "Execute now", 160, 102, 0xFFF176, center=True)
         self.foot = text(F_SMALL, "", 160, 130, WHITE, center=True)
         self.foot2 = text(F_SMALL, "Press a button or tap the pad to stop", 160, 148, 0xFFD0D0, center=True)
@@ -4092,7 +4439,7 @@ class RebalScreen(Screen):
         if now - a["at"] > REBAL_HOLD:
             self.stop("nobody pressed anything for 6 hours")
             return
-        self.bg[0] = 0xB00020 if int(now * 2) % 2 == 0 else 0x4A000D     # flashing red
+        self.bg[0] = tband(0xB00020) if int(now * 2) % 2 == 0 else tf(0x4A000D)     # flashing red
         if a["rings"] < REBAL_RINGS and now >= a["next"]:
             a["rings"] += 1
             a["next"] = now + REBAL_GAP
@@ -4226,6 +4573,8 @@ def play_next(cur=None):
 
 
 class Saver(Screen):
+    PLAIN = True
+
     def __init__(self, clock_xy, colour):
         global root
         Screen.__init__(self)
@@ -6796,7 +7145,7 @@ def home(request: Request):
                         '<a href="/stat/debug" style="background:#444">Stat feed</a> '
                         '<a href="/debug" style="background:#444">Debug</a></p></body>'
                         % (0 if auto_rotate else 1, "ON" if auto_rotate else "OFF",
-                           "off" if auto_rotate else "on", THEME.upper()))
+                           "off" if auto_rotate else "on", THEME_NAMES[THEME]))
     return Response(request, body, content_type="text/html")
 
 
@@ -6819,20 +7168,25 @@ def rotate_page(request: Request):
 def theme_page(request: Request):
     global reboot_at
     name = request.query_params.get("name", safe=False)
-    if name in ("aura", "classic", "default"):
+    if name in THEMES or name == "default":
         try:
-            microcontroller.nvm[0] = {"aura": 1, "classic": 2, "default": 0}[name]
+            microcontroller.nvm[0] = THEMES.index(name) + 1 if name in THEMES else 0
             reboot_at = time.monotonic() + 2
             msg = ("Switching to %s. The board restarts in a few seconds."
-                   % ("the THEME in settings.toml" if name == "default" else name.upper()))
+                   % ("the THEME in settings.toml" if name == "default" else THEME_NAMES[name]))
         except Exception as e:  # noqa: BLE001
             msg = "Couldn't save the choice: %s" % e
     else:
-        msg = "Current look: %s%s" % (THEME.upper(), " (chosen here)" if THEME_FROM_WEB
+        msg = "Current look: %s%s" % (THEME_NAMES[THEME], " (chosen here)" if THEME_FROM_WEB
                                       else " (from settings.toml)")
-    links = ('<a href="/theme?name=aura">Aura</a> &nbsp; <a href="/theme?name=classic">Classic</a>'
-             ' &nbsp; <a href="/theme?name=default" style="background:#444">Use settings.toml</a>'
-             ' &nbsp; <a href="/" style="background:#444">Back</a>')
+    rows = "".join(
+        '<p><a href="/theme?name=%s"%s>%s</a> <small>%s%s</small></p>'
+        % (t, ' style="background:#2e7d32"' if t == THEME else "", THEME_NAMES[t], THEME_ABOUT[t],
+           " &nbsp;<b>(now)</b>" if t == THEME else "") for t in THEME_ORDER)
+    links = (rows + '<p><small>The board restarts to switch (about 10 seconds). Retro terminal uses the '
+             'pixel fonts in /fonts/px on the board (copy that folder too).</small></p>'
+             '<p><a href="/theme?name=default" style="background:#444">Use settings.toml</a>'
+             ' &nbsp; <a href="/" style="background:#444">Back</a></p>')
     return Response(request, PAGE.replace("Zerodha login", "Look") % (msg, links),
                     content_type="text/html")
 
@@ -6998,9 +7352,10 @@ def settings_html(msg=""):
                        (("cycle", "A different one every 20 minutes"),), NIGHT_SCREEN),
                   NIGHT_BRIGHT))
     out.append('<h3>Look</h3>'
-               '<label>Theme <select name=THEME>%s</select> <small>(restarts the board)</small></label>'
+               '<label>Theme <select name=THEME>%s</select> <small>(restarts the board; '
+               '<a href="/theme">see them all</a>)</small></label>'
                '<label>Day brightness <input type=number step=0.05 min=0.05 max=1 name=DAY_BRIGHTNESS value=%s></label>'
-               % (_opt((("aura", "Aura"), ("classic", "Classic")), THEME), DAY_BRIGHT))
+               % (_opt(tuple((t, THEME_NAMES[t]) for t in THEME_ORDER), THEME), DAY_BRIGHT))
     out.append('<h3>News</h3>'
                '<label>Seconds per headline <input type=number name=NEWS_SECONDS min=2 max=120 value=%d></label>'
                '<label>Headlines per visit <input type=number name=NEWS_PER_VISIT min=1 max=50 value=%d></label>'
