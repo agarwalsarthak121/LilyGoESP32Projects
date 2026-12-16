@@ -35,9 +35,9 @@ Pick the look on the board's **Settings** page (or `/theme`, which lists them al
 | Look | `THEME` | Style |
 |---|---|---|
 | **Retro terminal** (default) | `terminal` | Its own screens, laid out like a text-mode terminal (below) |
-| **Glass cards** | `glass` | Deep blue-violet gradients (tinted by each screen's mood), frosted cards with light edges, soft pastel colours |
-| **Neon / cyberpunk** | `neon` | Black and purple, glowing cyan and magenta card edges, a synthwave grid on the floor |
-| **Minimal e-ink** | `eink` | Calm black and white, thin grey outlines, a single teal accent (and a muted red for losses) |
+| **Glass cards** | `glass` | Its own screens as frosted phone-style widgets on gradients tinted per screen |
+| **Neon / cyberpunk** | `neon` | Its own screens as a heads-up display: glowing numbers, brackets, segmented meters |
+| **Minimal e-ink** | `eink` | Its own screens as calm typography: big type, hairline rules, one teal accent |
 | **Aura** | `aura` | A different visual language per screen (below) |
 | **Classic** | `classic` | The original grey look |
 
@@ -67,9 +67,15 @@ Not a recolour: every screen is rebuilt as a 53 x 13 text-mode terminal (the boa
 
 The DESK screen is added to the front of your screen order once; Settings can move or drop it. The terminal screens read the same data as the other looks (the original screens keep fetching in the background), and the animations and rebalance alert keep their own look.
 
-### Glass, neon and e-ink
+### Glass cards, neon and minimal e-ink
 
-Glass, neon and e-ink are "skins" on the aura layouts: every colour goes through one mapping (`tc()` for text, `tf()` for fills) that repaints it in the skin's palette while keeping its meaning (gains stay good, losses bad, warnings warm), and backdrops, cards and pills get the skin's background, card fill and edge. The night clock still dims. The animations keep their own colours in every look. Retro terminal's big numbers use the blocky pixel fonts in `fonts/px/` (made by [`tools/fonts/make_pixel_fonts.py`](../tools/fonts/make_pixel_fonts.py)); without them it falls back to the normal fonts.
+Each has its own screen layouts too (the same screens and the DESK overview as the terminal, built in its own style):
+
+- **Glass cards**: frosted rounded widgets on deep gradients tinted per screen. DESK is four widgets (weather with an AQI meter, today's P&L, markets, the cricket score or your to-dos); weather has a hero card with a 24-hour area graph and three small cards; the portfolio shows movers as a bar chart around a midline; holdings are a treemap of tiles sized by value; the clock is an analog dial beside the time; Ask AI is a chat with bubbles.
+- **Neon / cyberpunk**: a `SYS//` heads-up display on black and purple with a floor grid, bright corner brackets, numbers with a magenta "chromatic" shadow, segmented meters for AQI, P&L and index moves, a `>> INCOMING` news screen that decrypts line by line, and a scrolling news marquee on DESK.
+- **Minimal e-ink**: black and soft white with hairline rules and lots of space. DESK reads like a note ("Good evening." then "24° and fog", "+₹2,270 today", "NIFTY is up"); weather is one huge temperature and three quiet columns; the clock is just the time and the day.
+
+The looks live in their own files (`ui_common.py` plus `ui_terminal.py`, `ui_glass.py`, `ui_neon.py`, `ui_eink.py`, next to `code.py`), and the board loads only the one in use. If its file is missing, that look falls back to its colours on the aura screens. The night clock dims in every look, and the animations and the rebalance alert keep their own look.
 
 ### `aura`
 
@@ -194,7 +200,7 @@ If the sensor ever goes quiet (stuck in configuration mode), the board notices: 
 ## Install
 
 1. Flash **CircuitPython 10.x** for the LilyGO T-Display-S3 (from [circuitpython.org](https://circuitpython.org/board/lilygo_tdisplay_s3/)).
-2. Copy `code.py`, `trivia_india.txt`, `fonts/` and `lib/` from this folder to the `CIRCUITPY` drive (or upload them through the web workflow at `http://<board-ip>/code/`).
+2. Copy `code.py`, the `ui_*.py` files, `trivia_india.txt`, `fonts/` and `lib/` from this folder to the `CIRCUITPY` drive (or upload them through the web workflow at `http://<board-ip>/code/`).
 3. Copy `settings.toml.example` to the board as `settings.toml` and fill in your Wi-Fi, town and API keys.
 4. The board restarts and the screens appear. Its IP address is printed on the serial console.
 

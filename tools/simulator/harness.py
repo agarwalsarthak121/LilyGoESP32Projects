@@ -3,6 +3,7 @@ os.environ["SDL_VIDEODRIVER"] = "dummy"
 HERE = os.path.dirname(os.path.abspath(__file__))
 BOARD = os.path.join(HERE, "..", "..", "t-display-dashboard")
 sys.path.insert(0, os.path.join(BOARD, "lib"))
+sys.path.insert(0, BOARD)                 # ui_*.py modules sit next to code.py
 
 os.environ.setdefault("TRIVIA_FILE", BOARD + "/trivia_india.txt")
 
@@ -512,8 +513,8 @@ if os.environ.get("SHOTS"):              # SHOTS=<dir>: one PNG per screen plus 
                     sc.enter(time.monotonic()); sc.tick(time.monotonic()); sc.frame(time.monotonic())
                 except Exception as e:
                     print("enter/tick", n, repr(e))
-            if NS.get("TERM") and n in NS.get("TVIEWS", {}):
-                NS["term_frame"](n, time.monotonic())
+            if NS.get("UI") is not None:
+                NS["UI"].frame(n, time.monotonic())
             disp.root_group = NS["ALL_SCREENS"][n]; disp.refresh()
             f = os.path.join(d, n + ".png"); pygame.image.save(surf, f); tiles.append((n, f))
         except Exception as e:
