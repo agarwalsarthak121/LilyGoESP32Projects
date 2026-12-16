@@ -34,7 +34,7 @@ Pick the look on the board's **Settings** page (or `/theme`, which lists them al
 
 | Look | `THEME` | Style |
 |---|---|---|
-| **Retro terminal** (default) | `terminal` | Phosphor green on black with scanlines, boxy windows, blocky pixel numbers; amber and red for warnings and losses |
+| **Retro terminal** (default) | `terminal` | Its own screens, laid out like a text-mode terminal (below) |
 | **Glass cards** | `glass` | Deep blue-violet gradients (tinted by each screen's mood), frosted cards with light edges, soft pastel colours |
 | **Neon / cyberpunk** | `neon` | Black and purple, glowing cyan and magenta card edges, a synthwave grid on the floor |
 | **Minimal e-ink** | `eink` | Calm black and white, thin grey outlines, a single teal accent (and a muted red for losses) |
@@ -47,7 +47,29 @@ Pick the look on the board's **Settings** page (or `/theme`, which lists them al
 | **Neon / cyberpunk** | **Minimal e-ink** |
 | ![Neon](docs/theme-neon.png) | ![E-ink](docs/theme-eink.png) |
 
-Terminal, glass, neon and e-ink are "skins" on the aura layouts: every colour goes through one mapping (`tc()` for text, `tf()` for fills) that repaints it in the skin's palette while keeping its meaning (gains stay good, losses bad, warnings warm), and backdrops, cards and pills get the skin's background, card fill and edge. The night clock still dims. Retro terminal also uses the pixel fonts in `fonts/px/` (made by [`tools/fonts/make_pixel_fonts.py`](../tools/fonts/make_pixel_fonts.py)); without them it falls back to the normal fonts. The animations keep their own colours in every look.
+### Retro terminal
+
+Not a recolour: every screen is rebuilt as a 53 x 13 text-mode terminal (the board's own 6 x 12 pixel font) under an inverse-video status bar, with a `desk:~$` command line, ASCII bars, phosphor line graphs, big blocky pixel numbers, a blinking cursor and scanlines. Gains are bright green, losses red, warnings amber, and the night clock and status bar turn dim amber.
+
+| Screen | Layout |
+|---|---|
+| **DESK** (new) | `status --all`: one line each for weather and AQI, today's P&L, NIFTY/SENSEX, the cricket score, open to-dos, the top headline and the internet, plus today's at-desk strip from the presence sensor (one cell per 30 minutes) |
+| Weather | `weather --town`: big temperature, condition, feels/low/high, humidity, wind, pressure, AQI band, a 24-hour temperature graph, room temperature |
+| Portfolio | `kite pnl --today`: big P&L, total, invested/current, the five biggest movers with centred +/- bars, positions |
+| My stocks | `kite ls --picked`: a table of symbol, LTP, day %, P&L and stop-loss/target, 10 per page |
+| Holdings | `du -h ~/holdings`: every holding by value with a weight bar coloured by today's move |
+| Markets | `quote --indices`: each index's value and % change in double-size type, open/closed |
+| Cricket | `score --live`: both teams' scores in double size (the batting side marked), batters, bowler, run rates, recent balls, last wicket, the equation |
+| News | `tail -f /var/log/news`: the headline typed out in double size, then the next two |
+| To-do, Trivia, Stat, Ask AI, Advisor, Teji | `todo ls`, `quiz --india` with a countdown bar, `statsguru`, `ask gemini` with the answer typed out, `advisor --pick`, `teji --calls` |
+| Pet | `cat ~/sheru`: an ASCII dog that wags with the market, its mood, words and a belly bar |
+| Clock | Huge blocky time, seconds, the date, weather, how much of the day has gone, `uptime` |
+
+The DESK screen is added to the front of your screen order once; Settings can move or drop it. The terminal screens read the same data as the other looks (the original screens keep fetching in the background), and the animations and rebalance alert keep their own look.
+
+### Glass, neon and e-ink
+
+Glass, neon and e-ink are "skins" on the aura layouts: every colour goes through one mapping (`tc()` for text, `tf()` for fills) that repaints it in the skin's palette while keeping its meaning (gains stay good, losses bad, warnings warm), and backdrops, cards and pills get the skin's background, card fill and edge. The night clock still dims. The animations keep their own colours in every look. Retro terminal's big numbers use the blocky pixel fonts in `fonts/px/` (made by [`tools/fonts/make_pixel_fonts.py`](../tools/fonts/make_pixel_fonts.py)); without them it falls back to the normal fonts.
 
 ### `aura`
 
